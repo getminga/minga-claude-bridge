@@ -80,14 +80,23 @@ defmodule MingaClaudeBridge.StatusTest do
     assert Status.models(status) == models
 
     :ok = Status.put(status, :cred, {:unavailable, :not_signed_in, "Run claude auth login."})
-    assert Status.models(status) == []
+    assert Status.models(status) == :hidden
 
     :ok = Status.put_models(status, models)
     :ok = Status.put(status, :cred, {:ready, "Claude Pro"})
     :ok = Status.no_subscription(status, :cred, "Manage your subscription, then re-check.")
-    assert Status.models(status) == []
+    assert Status.models(status) == :hidden
     assert_receive {:reported, {:unavailable, :no_subscription, remedy}}
     refute remedy =~ "claude auth login"
+  end
+
+  test "a ready credential returning empty models stays distinct from :hidden", %{status: status} do
+    :ok = Status.put(status, :cred, {:unavailable, :not_signed_in, "Run claude auth login."})
+    assert Status.models(status) == :hidden
+
+    :ok = Status.put_models(status, [])
+    :ok = Status.put(status, :cred, {:ready, "Claude Pro"})
+    assert Status.models(status) == []
   end
 
   test "signing out one credential does not clear models while another credential is ready", %{
@@ -97,6 +106,27 @@ defmodule MingaClaudeBridge.StatusTest do
     :ok = Status.put_models(status, models)
     :ok = Status.put(status, :active, {:ready, "Claude Pro"})
     :ok = Status.put(status, :stale, {:unavailable, :not_signed_in, "Run claude auth login."})
+    assert Status.models(status) == models
+  end
+
+  test "a transient failure on the active credential prevents a stale sign-out from clearing models",
+       %{status: status} do
+    models = [%{"value" => "sonnet", "displayName" => "Sonnet"}]
+    :ok = Status.put_models(status, models)
+    :ok = Status.put(status, :active, {:ready, "Claude Pro"})
+    :ok = Status.put(status, :active, {:unavailable, :unreachable, "Timed out"})
+    :ok = Status.put(status, :stale, {:unavailable, :not_signed_in, "Run claude auth login."})
+    assert Status.models(status) == models
+  end
+
+  test "no_subscription for a stale credential does not report route-wide while another credential is ready",
+       %{status: status} do
+    models = [%{"value" => "sonnet", "displayName" => "Sonnet"}]
+    :ok = Status.put_models(status, models)
+    :ok = Status.put(status, :active, {:ready, "Claude Pro"})
+    :ok = Status.no_subscription(status, :stale, "Manage your subscription, then re-check.")
+
+    refute_received {:reported, {:unavailable, :no_subscription, _remedy}}
     assert Status.models(status) == models
   end
 end

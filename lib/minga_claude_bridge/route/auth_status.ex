@@ -17,7 +17,7 @@ defmodule MingaClaudeBridge.Route.AuthStatus do
 
   @no_entitlement_statuses ~w(none inactive canceled cancelled expired no_subscription revoked)
 
-  @no_subscription_pattern ~r/no active (claude( code)? )?subscription|subscription (has been |is )?(cancel(l)?ed|expired|inactive|required)|requires? an? active .*subscription|not entitled|does not have (an? active )?subscription|without an? active subscription/i
+  @no_subscription_pattern ~r/no active (?:claude(?: code)? )?subscription|subscription (?:has been |is )?(?:cancel(?:l)?ed|expired|inactive|required)|requires? an? active (?:claude(?: code)? )?subscription|does not have (?:an? active )?(?:claude(?: code)? )?subscription|without an? active (?:claude(?: code)? )?subscription|not entitled to (?:use )?claude(?: code)?\b/i
 
   @typedoc "Safe classification of `claude auth status --json`. Carries no email, org id, token, or raw payload."
   @type result ::
@@ -204,12 +204,21 @@ defmodule MingaClaudeBridge.Route.AuthStatus do
   defp close_and_kill(port) do
     os_pid = Port.info(port, :os_pid)
     Port.close(port)
+    drain_port(port)
 
     case os_pid do
       {:os_pid, pid} when is_integer(pid) -> OsProcess.signal(pid, :kill)
       _none -> :ok
     end
   rescue
-    ArgumentError -> :ok
+    ArgumentError -> drain_port(port)
+  end
+
+  defp drain_port(port) do
+    receive do
+      {^port, _message} -> drain_port(port)
+    after
+      0 -> :ok
+    end
   end
 end

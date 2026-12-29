@@ -99,6 +99,8 @@ defmodule MingaClaudeBridge.Route.AuthStatusTest do
       for message <- [
             "Billing error",
             "Payment failed, please update your card.",
+            "Your account requires an active payment method to renew your subscription.",
+            "Not entitled to extra usage credits.",
             "Credit balance is too low.",
             "Claude AI usage limit reached.",
             "Rate limit exceeded.",

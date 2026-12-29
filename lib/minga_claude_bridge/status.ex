@@ -54,8 +54,8 @@ defmodule MingaClaudeBridge.Status do
   def no_subscription(server, key, remedy) when is_binary(remedy),
     do: call(server, {:no_subscription, key, remedy}, :ok)
 
-  @doc "Returns the model entries of Claude Code's last `initialize` answer, `[]` after a confirmed signed-out or no-subscription result, or `nil` before the first probe or when the server is not running."
-  @spec models(GenServer.server()) :: [map()] | nil
+  @doc "Returns the model entries of Claude Code's last `initialize` answer, `:hidden` after a confirmed signed-out or no-subscription result (when no other credential is usable), or `nil` before the first probe or when the server is not running."
+  @spec models(GenServer.server()) :: [map()] | :hidden | nil
   def models(server), do: call(server, :models, nil)
 
   @doc "Records the model entries of a probe."
@@ -147,6 +147,7 @@ defmodule MingaClaudeBridge.Status do
        models: nil,
        context_windows: %{},
        windows: %{},
+       credential_states: %{},
        ready_labels: %{},
        usage_labels: %{},
        measuring: %{},
@@ -178,8 +179,9 @@ defmodule MingaClaudeBridge.Status do
   def handle_call({:no_subscription, key, remedy}, _from, state) do
     availability = {:unavailable, :no_subscription, remedy}
     cache = Map.put(state.cache, key, {availability, System.monotonic_time(:millisecond)})
+    other_usable? = other_credential_usable?(state.credential_states, key)
     state = apply_availability(%{state | cache: cache}, key, availability)
-    report(state, availability)
+    unless other_usable?, do: report(state, availability)
     {:reply, :ok, state}
   end
 
@@ -272,24 +274,44 @@ defmodule MingaClaudeBridge.Status do
   defp notify(%{notify: pid}, message) when is_pid(pid), do: send(pid, message)
   defp notify(_state, _message), do: :ok
 
-  defp apply_availability(state, key, {:ready, label}),
-    do: %{state | label: label, ready_labels: Map.put(state.ready_labels, key, label)}
+  defp apply_availability(state, key, {:ready, label}) do
+    %{
+      state
+      | label: label,
+        credential_states: Map.put(state.credential_states, key, :ready),
+        ready_labels: Map.put(state.ready_labels, key, label)
+    }
+  end
 
   defp apply_availability(state, key, {:unavailable, reason, _remedy})
        when reason in @hidden_reasons do
+    credential_states = Map.put(state.credential_states, key, :hidden)
     ready_labels = Map.delete(state.ready_labels, key)
-    models = if map_size(ready_labels) == 0, do: [], else: state.models
+    models = if other_credential_usable?(credential_states, key), do: state.models, else: :hidden
 
     %{
       state
-      | ready_labels: ready_labels,
+      | credential_states: credential_states,
+        ready_labels: ready_labels,
         usage_labels: Map.delete(state.usage_labels, key),
         models: models
     }
   end
 
-  defp apply_availability(state, key, _unavailable),
-    do: %{state | ready_labels: Map.delete(state.ready_labels, key)}
+  defp apply_availability(state, key, _unavailable) do
+    %{
+      state
+      | credential_states: Map.put(state.credential_states, key, :transient),
+        ready_labels: Map.delete(state.ready_labels, key)
+    }
+  end
+
+  defp other_credential_usable?(credential_states, key) do
+    credential_states
+    |> Map.delete(key)
+    |> Map.values()
+    |> Enum.any?(&(&1 in [:ready, :transient]))
+  end
 
   # The account answer may lack a plan name. When usage names the plan and this credential's own
   # check was ready with the generic or inconclusive label, the route reports the plan. Another

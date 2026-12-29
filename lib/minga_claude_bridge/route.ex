@@ -45,15 +45,15 @@ defmodule MingaClaudeBridge.Route do
 
   defp models_from_config(%Config{} = config) do
     # Never start Claude Code here: Minga lists models during registration.
-    # Availability probes record the real list (or `[]` after a confirmed unusable check).
+    # Availability probes record the real list (or `:hidden` after a confirmed unusable check).
     case Status.models(config.status) do
       [_ | _] = entries ->
         entries |> to_models(Status.context_windows(config.status)) |> with_fallback()
 
-      [] ->
+      :hidden ->
         []
 
-      nil ->
+      _unprobed_or_empty ->
         Mapping.fallback_models()
     end
   end

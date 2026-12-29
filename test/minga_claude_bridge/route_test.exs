@@ -741,6 +741,30 @@ defmodule MingaClaudeBridge.RouteTest do
       assert [%{id: "sonnet"}] = Route.models(status: config.status)
     end
 
+    test "ready initialize with empty models keeps fallback models instead of hiding them", %{
+      config: config
+    } do
+      task = Task.async(fn -> Route.discover(config, nil) end)
+      cc = started_without_init()
+
+      push(cc, %{
+        "type" => "control_response",
+        "response" => %{
+          "subtype" => "success",
+          "request_id" => "minga_init",
+          "response" => %{
+            "account" => %{"subscriptionType" => "Claude Pro"},
+            "models" => [],
+            "claude_code_version" => "2.1.330"
+          }
+        }
+      })
+
+      assert {{:ready, "Claude Pro"}, models} = Task.await(task)
+      assert models == Mapping.fallback_models()
+      assert Route.models(status: config.status) == Mapping.fallback_models()
+    end
+
     test "recovery after confirmed no-subscription restores models without waiting for TTL", %{
       config: config
     } do
@@ -828,6 +852,37 @@ defmodule MingaClaudeBridge.RouteTest do
 
       refute_received {:reported, :reporter, {:unavailable, :no_subscription, _remedy}}
       assert [%{id: "sonnet"}] = Route.models(status: config.status)
+    end
+
+    test "payment-method and extra-usage billing_error messages keep models", %{config: config} do
+      for message <- [
+            "Your account requires an active payment method to renew your subscription.",
+            "Not entitled to extra usage credits."
+          ] do
+        Status.put_models(config.status, [%{"value" => "sonnet", "displayName" => "Sonnet"}])
+        response = Route.stream(request([user("hello")]), config)
+        cc = started()
+        _prompt = written(cc)
+
+        push(cc, [
+          system_init(),
+          %{
+            "type" => "assistant",
+            "error" => "billing_error",
+            "message" => %{"model" => "<synthetic>", "content" => []}
+          },
+          %{
+            "type" => "result",
+            "subtype" => "success",
+            "is_error" => true,
+            "result" => message
+          }
+        ])
+
+        assert [{:finish, {:error, {:claude_error, :success, ^message}}}] = events!(response)
+        refute_received {:reported, :reporter, {:unavailable, :no_subscription, _remedy}}
+        assert [%{id: "sonnet"}] = Route.models(status: config.status)
+      end
     end
   end
 
