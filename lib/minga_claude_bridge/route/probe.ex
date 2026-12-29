@@ -10,7 +10,27 @@ defmodule MingaClaudeBridge.Route.Probe do
   """
 
   alias MingaClaudeBridge.{Launch, Session}
-  alias MingaClaudeBridge.Route.Config
+  alias MingaClaudeBridge.Route.{AuthStatus, Config}
+
+  @inconclusive_label "Claude Code (check inconclusive)"
+
+  @doc "Reads local sign-in and explicit entitlement signals through `claude auth status --json` when configured or using the real Port transport. Returns `:skip` for non-Port transports without an explicit `:auth_status` override."
+  @spec auth_status(Config.t(), %{optional(String.t()) => String.t()}) ::
+          AuthStatus.result() | :skip
+  def auth_status(%Config{auth_status: fun} = config, credential_env)
+      when is_function(fun, 2),
+      do: fun.(config, credential_env)
+
+  def auth_status(
+        %Config{
+          transport: {MingaClaudeBridge.Transport.Port, opts},
+          auth_status_timeout: timeout
+        },
+        credential_env
+      ),
+      do: AuthStatus.run(opts, credential_env, timeout)
+
+  def auth_status(%Config{}, _credential_env), do: :skip
 
   @doc """
   Runs one readiness probe with the route credential's `env` and stops it. Returns `{:ok, info}` (see `MingaClaudeBridge.Session.info/1`) as soon as Claude Code answers `initialize`, or `{:error, reason}`, where `reason` is the transport start error (for example `:claude_not_found`), the session's death reason (for example `{:unsupported_version, v}`), or `:timeout`.
@@ -119,8 +139,17 @@ defmodule MingaClaudeBridge.Route.Probe do
   @doc "Returns true when Claude Code's `initialize` account reports a sign-in."
   @spec signed_in?(map() | nil) :: boolean()
   def signed_in?(%{"tokenSource" => "none"}), do: false
+  def signed_in?(%{"loggedIn" => false}), do: false
   def signed_in?(account) when is_map(account) and map_size(account) > 0, do: true
   def signed_in?(_none), do: false
+
+  @doc "Returns true only when Claude Code's `initialize` account carries an explicit no-subscription signal."
+  @spec no_entitlement?(map() | nil) :: boolean()
+  def no_entitlement?(account), do: AuthStatus.no_entitlement_account?(account)
+
+  @doc "The ready label used when local sign-in succeeds but no reliable entitlement/plan signal is available."
+  @spec inconclusive_label() :: String.t()
+  def inconclusive_label, do: @inconclusive_label
 
   @doc """
   Returns the plan label for a signed-in account, never the email: the account's `subscriptionType`, else `usage_label` (the plan named by the last `get_usage` answer, see `MingaClaudeBridge.Route.PlanUsage.plan_label/1`), else "Claude Code".

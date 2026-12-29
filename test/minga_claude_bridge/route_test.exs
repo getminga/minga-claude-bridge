@@ -610,6 +610,7 @@ defmodule MingaClaudeBridge.RouteTest do
         {:claude_not_found, :unreachable, "Install it"},
         {{:transport_start_failed, :claude_not_found}, :unreachable, "Install it"},
         {:not_signed_in, :auth_failed, "claude auth login"},
+        {:no_subscription, :auth_failed, "Manage your subscription"},
         {{:rate_limited, nil}, :rate_limited, "Wait for it to reset"},
         {{:rate_limited, 1_900_000_000}, :rate_limited, "resets at 2030-03-17"},
         {{:claude_error, :success, "Claude AI usage limit reached"}, :rate_limited, "plan limit"},
@@ -635,6 +636,261 @@ defmodule MingaClaudeBridge.RouteTest do
 
       assert length(Enum.uniq(messages)) >= 12
     end
+
+    test "no_subscription remedy does not suggest signing in again" do
+      assert {:auth_failed, message} = Route.classify_error(:no_subscription)
+      refute message =~ "claude auth login"
+    end
+  end
+
+  describe "discover/2" do
+    test "signed-out auth status hides models without spawning initialize", %{config: config} do
+      Status.put_models(config.status, [%{"value" => "sonnet", "displayName" => "Sonnet"}])
+      config = %{config | auth_status: fn _cfg, _env -> :signed_out end}
+
+      assert {{:unavailable, :not_signed_in, remedy}, []} = Route.discover(config, nil)
+      assert remedy =~ "claude auth login"
+      assert Route.models(status: config.status) == []
+      refute_received {:scripted_started, _ref, _session, _opts}
+    end
+
+    test "explicit no-subscription auth status hides models and avoids suggesting sign-in", %{
+      config: config
+    } do
+      Status.put_models(config.status, [%{"value" => "sonnet", "displayName" => "Sonnet"}])
+      config = %{config | auth_status: fn _cfg, _env -> {:no_subscription, :explicit} end}
+
+      assert {{:unavailable, :no_subscription, remedy}, []} = Route.discover(config, nil)
+      refute remedy =~ "claude auth login"
+      assert Route.models(status: config.status) == []
+      refute_received {:scripted_started, _ref, _session, _opts}
+    end
+
+    test "initialize signed-out response does not store advertised models or return fallbacks", %{
+      config: config
+    } do
+      task = Task.async(fn -> Route.discover(config, nil) end)
+      cc = started_without_init()
+
+      push(cc, %{
+        "type" => "control_response",
+        "response" => %{
+          "subtype" => "success",
+          "request_id" => "minga_init",
+          "response" => %{
+            "account" => %{"tokenSource" => "none", "apiProvider" => "firstParty"},
+            "models" => [%{"value" => "sonnet", "displayName" => "Sonnet"}],
+            "claude_code_version" => "2.1.330"
+          }
+        }
+      })
+
+      assert {{:unavailable, :not_signed_in, _remedy}, []} = Task.await(task)
+      assert Route.models(status: config.status) == []
+    end
+
+    test "initialize with no subscription signal stays available as inconclusive and hides account data",
+         %{config: config} do
+      task = Task.async(fn -> Route.discover(config, nil) end)
+      cc = started_without_init()
+
+      push(cc, %{
+        "type" => "control_response",
+        "response" => %{
+          "subtype" => "success",
+          "request_id" => "minga_init",
+          "response" => %{
+            "account" => %{"email" => "private@example.test", "apiProvider" => "firstParty"},
+            "models" => [%{"value" => "sonnet", "displayName" => "Sonnet"}],
+            "claude_code_version" => "2.1.330"
+          }
+        }
+      })
+
+      assert {{:ready, "Claude Code (check inconclusive)"}, [%{id: "sonnet"}]} = Task.await(task)
+      refute Enum.any?(Route.models(status: config.status), &(&1.id =~ "private"))
+    end
+
+    test "transient failure keeps models instead of treating failure as revocation", %{
+      config: config
+    } do
+      Status.put_models(config.status, [%{"value" => "sonnet", "displayName" => "Sonnet"}])
+      config = %{config | auth_status: fn _cfg, _env -> {:error, :timeout} end}
+
+      task = Task.async(fn -> Route.discover(config, nil) end)
+      cc = started_without_init()
+      Scripted.exit(cc.session, cc.ref, 1)
+
+      assert {{:unavailable, :claude_failed, _remedy}, :keep_models} = Task.await(task)
+      assert [%{id: "sonnet"}] = Route.models(status: config.status)
+    end
+
+    test "active plan limit keeps models and reset context distinct from revocation", %{
+      config: config
+    } do
+      Status.put_models(config.status, [%{"value" => "sonnet", "displayName" => "Sonnet"}])
+      resets_at = System.os_time(:second) + 3_600
+
+      Status.rate_limit(config.status, %MingaClaudeBridge.Wire.RateLimit{
+        status: :rejected,
+        resets_at: resets_at
+      })
+
+      assert {{:unavailable, :rate_limited, remedy}, :keep_models} = Route.discover(config, nil)
+      assert remedy =~ "resets at"
+      assert [%{id: "sonnet"}] = Route.models(status: config.status)
+    end
+
+    test "ready initialize with empty models keeps fallback models instead of hiding them", %{
+      config: config
+    } do
+      task = Task.async(fn -> Route.discover(config, nil) end)
+      cc = started_without_init()
+
+      push(cc, %{
+        "type" => "control_response",
+        "response" => %{
+          "subtype" => "success",
+          "request_id" => "minga_init",
+          "response" => %{
+            "account" => %{"subscriptionType" => "Claude Pro"},
+            "models" => [],
+            "claude_code_version" => "2.1.330"
+          }
+        }
+      })
+
+      assert {{:ready, "Claude Pro"}, models} = Task.await(task)
+      assert models == Mapping.fallback_models()
+      assert Route.models(status: config.status) == Mapping.fallback_models()
+    end
+
+    test "recovery after confirmed no-subscription restores models without waiting for TTL", %{
+      config: config
+    } do
+      config = %{config | availability_ttl: 60_000}
+
+      denied = %{config | auth_status: fn _cfg, _env -> {:no_subscription, :explicit} end}
+      assert {{:unavailable, :no_subscription, _}, []} = Route.discover(denied, nil)
+      assert Route.models(status: config.status) == []
+
+      restored = %{config | auth_status: fn _cfg, _env -> {:signed_in, "Claude Pro"} end}
+      task = Task.async(fn -> Route.discover(restored, nil) end)
+      cc = started_without_init()
+
+      push(cc, %{
+        "type" => "control_response",
+        "response" => %{
+          "subtype" => "success",
+          "request_id" => "minga_init",
+          "response" => %{
+            "account" => %{"subscriptionType" => "Claude Pro"},
+            "models" => [%{"value" => "opus", "displayName" => "Opus"}],
+            "claude_code_version" => "2.1.330"
+          }
+        }
+      })
+
+      assert {{:ready, "Claude Pro"}, [%{id: "opus"}]} = Task.await(task)
+      assert [%{id: "opus"}] = Route.models(status: config.status)
+    end
+  end
+
+  describe "billing_error classification during turns" do
+    test "explicit no-subscription billing_error marks route unavailable and hides models", %{
+      config: config
+    } do
+      Status.put_models(config.status, [%{"value" => "sonnet", "displayName" => "Sonnet"}])
+      response = Route.stream(request([user("hello")]), config)
+      cc = started()
+      _prompt = written(cc)
+
+      push(cc, [
+        system_init(),
+        %{
+          "type" => "assistant",
+          "error" => "billing_error",
+          "message" => %{"model" => "<synthetic>", "content" => []}
+        },
+        %{
+          "type" => "result",
+          "subtype" => "success",
+          "is_error" => true,
+          "result" => "No active Claude subscription found."
+        }
+      ])
+
+      assert [{:finish, {:error, :no_subscription}}] = events!(response)
+      assert_receive {:reported, :reporter, {:unavailable, :no_subscription, remedy}}
+      refute remedy =~ "claude auth login"
+      assert Route.models(status: config.status) == []
+    end
+
+    test "generic billing_error does not revoke subscription or hide models", %{config: config} do
+      Status.put_models(config.status, [%{"value" => "sonnet", "displayName" => "Sonnet"}])
+      response = Route.stream(request([user("hello")]), config)
+      cc = started()
+      _prompt = written(cc)
+
+      push(cc, [
+        system_init(),
+        %{
+          "type" => "assistant",
+          "error" => "billing_error",
+          "message" => %{"model" => "<synthetic>", "content" => []}
+        },
+        %{
+          "type" => "result",
+          "subtype" => "success",
+          "is_error" => true,
+          "result" => "Payment processing error."
+        }
+      ])
+
+      assert [{:finish, {:error, {:claude_error, :success, "Payment processing error."}}}] =
+               events!(response)
+
+      refute_received {:reported, :reporter, {:unavailable, :no_subscription, _remedy}}
+      assert [%{id: "sonnet"}] = Route.models(status: config.status)
+    end
+
+    test "payment-method and extra-usage billing_error messages keep models", %{config: config} do
+      for message <- [
+            "Your account requires an active payment method to renew your subscription.",
+            "Not entitled to extra usage credits."
+          ] do
+        Status.put_models(config.status, [%{"value" => "sonnet", "displayName" => "Sonnet"}])
+        response = Route.stream(request([user("hello")]), config)
+        cc = started()
+        _prompt = written(cc)
+
+        push(cc, [
+          system_init(),
+          %{
+            "type" => "assistant",
+            "error" => "billing_error",
+            "message" => %{"model" => "<synthetic>", "content" => []}
+          },
+          %{
+            "type" => "result",
+            "subtype" => "success",
+            "is_error" => true,
+            "result" => message
+          }
+        ])
+
+        assert [{:finish, {:error, {:claude_error, :success, ^message}}}] = events!(response)
+        refute_received {:reported, :reporter, {:unavailable, :no_subscription, _remedy}}
+        assert [%{id: "sonnet"}] = Route.models(status: config.status)
+      end
+    end
+  end
+
+  defp started_without_init do
+    assert_receive {:scripted_started, ref, session, opts}
+    assert_receive {:scripted_line, ^ref, initialize}
+    assert %{"request" => %{"subtype" => "initialize"}} = JSON.decode!(initialize)
+    %{ref: ref, session: session, opts: opts}
   end
 
   describe "models/1" do

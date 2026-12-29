@@ -8,6 +8,8 @@ defmodule MingaClaudeBridge.Route.Config do
     * `:registry`, `:supervisor`, `:status`, `:tasks` - the conversation registry, the session supervisor, the status server, and the task supervisor started by `MingaClaudeBridge.Supervisor`.
     * `:session_opts` - extra `MingaClaudeBridge.Session` options, for example `:idle_timeout`.
     * `:probe_timeout` - milliseconds a probe waits for Claude Code's `initialize` answer.
+    * `:auth_status` - optional `(config, credential_env -> AuthStatus.result() | :skip)` override for tests. Defaults to `nil`, which runs `claude auth status --json` when `:transport` is `MingaClaudeBridge.Transport.Port` and skips otherwise.
+    * `:auth_status_timeout` - milliseconds `claude auth status --json` may run before timing out.
     * `:measure_deadline` - milliseconds a background measurement (plan usage and context windows) may run, including its own Claude Code startup.
     * `:window_ttl` - milliseconds a measured context window stays fresh. Defaults to 24 hours.
     * `:availability_ttl` - milliseconds an availability result is reused.
@@ -21,6 +23,11 @@ defmodule MingaClaudeBridge.Route.Config do
           tasks: GenServer.server(),
           session_opts: keyword(),
           probe_timeout: pos_integer(),
+          auth_status:
+            (t(), %{optional(String.t()) => String.t()} ->
+               MingaClaudeBridge.Route.AuthStatus.result() | :skip)
+            | nil,
+          auth_status_timeout: pos_integer(),
           measure_deadline: pos_integer(),
           window_ttl: non_neg_integer(),
           availability_ttl: non_neg_integer()
@@ -33,6 +40,8 @@ defmodule MingaClaudeBridge.Route.Config do
             tasks: MingaClaudeBridge.TaskSupervisor,
             session_opts: [],
             probe_timeout: 4_000,
+            auth_status: nil,
+            auth_status_timeout: 4_000,
             measure_deadline: 10_000,
             window_ttl: 24 * 60 * 60 * 1000,
             availability_ttl: 30_000

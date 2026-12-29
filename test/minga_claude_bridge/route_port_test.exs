@@ -115,6 +115,111 @@ defmodule MingaClaudeBridge.RoutePortTest do
       broken = %{config | transport: {PortTransport, executable: "/nonexistent/claude"}}
       assert {:ready, _} = Route.availability("claude_bridge", nil, broken)
     end
+
+    test "auth status signed-out clears models and avoids returning fallback models", ctx do
+      assert {{:unavailable, :not_signed_in, remedy}, []} =
+               Route.discover(config(ctx, %{"FAKE_CLAUDE_SIGNED_OUT" => "1"}), nil)
+
+      assert remedy =~ "claude auth login"
+      assert Route.models(status: ctx.status) == []
+    end
+
+    test "auth status explicit no-subscription clears models without suggesting sign-in", ctx do
+      payload = JSON.encode!(%{"loggedIn" => true, "subscriptionStatus" => "canceled"})
+
+      assert {{:unavailable, :no_subscription, remedy}, []} =
+               Route.discover(config(ctx, %{"FAKE_CLAUDE_AUTH_STATUS" => payload}), nil)
+
+      refute remedy =~ "claude auth login"
+      assert Route.models(status: ctx.status) == []
+    end
+
+    test "auth status failure or invalid json falls through safely without revoking access",
+         ctx do
+      assert {{:ready, "Claude Pro"}, [_ | _]} =
+               Route.discover(config(ctx, %{"FAKE_CLAUDE_AUTH_EXIT" => "1"}), nil)
+
+      assert {{:ready, "Claude Pro"}, [_ | _]} =
+               Route.discover(config(ctx, %{"FAKE_CLAUDE_AUTH_STATUS" => "not-json"}), nil)
+    end
+
+    test "auth status recovers immediately via discover/2 after sign-in is restored", ctx do
+      signed_out = %{
+        config(ctx, %{"FAKE_CLAUDE_SIGNED_OUT" => "1"})
+        | availability_ttl: 60_000
+      }
+
+      assert {{:unavailable, :not_signed_in, _remedy}, []} = Route.discover(signed_out, nil)
+      assert Route.models(status: ctx.status) == []
+
+      signed_in = %{config(ctx, %{}) | availability_ttl: 60_000}
+      assert {{:ready, "Claude Pro"}, [_ | _] = models} = Route.discover(signed_in, nil)
+      assert Enum.any?(models, &(&1.id == "haiku"))
+      assert Route.models(status: ctx.status) == models
+    end
+
+    test "auth status timeout falls through safely without revoking access", ctx do
+      config = %{
+        config(ctx, %{"FAKE_CLAUDE_AUTH_DELAY" => "2"})
+        | auth_status_timeout: 100
+      }
+
+      assert {{:ready, "Claude Pro"}, [_ | _]} = Route.discover(config, nil)
+    end
+
+    test "auth status honors credential env validation and never spawns claude on forbidden keys",
+         ctx do
+      credential = %Credential{env: %{"HOME" => "/elsewhere"}}
+
+      assert {{:unavailable, :invalid_route_credential, remedy}, :keep_models} =
+               Route.discover(config(ctx, %{}), credential)
+
+      assert remedy =~ "HOME"
+    end
+
+    test "auth status never leaks account identifiers in labels or logs", ctx do
+      payload =
+        JSON.encode!(%{
+          "loggedIn" => true,
+          "subscriptionType" => "max",
+          "email" => "secret-person@example.test",
+          "orgId" => "secret-org-id",
+          "orgName" => "Secret Org"
+        })
+
+      Logger.configure(level: :debug)
+      on_exit(fn -> Logger.configure(level: :error) end)
+
+      log =
+        capture_log(fn ->
+          assert {{:ready, label}, _models} =
+                   Route.discover(config(ctx, %{"FAKE_CLAUDE_AUTH_STATUS" => payload}), nil)
+
+          assert label == "Claude Pro"
+        end)
+
+      refute log =~ "secret-person@example.test"
+      refute log =~ "secret-org-id"
+      refute log =~ "Secret Org"
+    end
+
+    test "usage check failure logs only the safe tag, never raw control error text", ctx do
+      config = config(ctx, %{"FAKE_CLAUDE_USAGE_ERROR" => "secret-person@example.test org-999"})
+
+      Logger.configure(level: :warning)
+      on_exit(fn -> Logger.configure(level: :error) end)
+
+      log =
+        capture_log(fn ->
+          assert {:ready, "Claude Pro"} = Route.availability("claude_bridge", nil, config)
+          assert_receive {:claude_bridge_measurement, :started, key}, 5_000
+          assert_receive {:claude_bridge_measurement, :finished, ^key}, 15_000
+        end)
+
+      assert log =~ "(control_error)"
+      refute log =~ "secret-person@example.test"
+      refute log =~ "org-999"
+    end
   end
 
   describe "background measurement" do

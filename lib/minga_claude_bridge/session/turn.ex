@@ -44,7 +44,8 @@ defmodule MingaClaudeBridge.Session.Turn do
             stop_reason: StopReason.t() | nil,
             usage: Event.usage(),
             streamed: MapSet.t(String.t()),
-            fallback: %{id: String.t(), usage: Event.usage()} | nil
+            fallback: %{id: String.t(), usage: Event.usage()} | nil,
+            last_error: Assistant.error() | nil
           }
 
   defstruct message: :closed,
@@ -53,7 +54,8 @@ defmodule MingaClaudeBridge.Session.Turn do
             stop_reason: nil,
             usage: @zero,
             streamed: MapSet.new(),
-            fallback: nil
+            fallback: nil,
+            last_error: nil
 
   @doc "Returns an empty turn."
   @spec new() :: t()
@@ -129,10 +131,15 @@ defmodule MingaClaudeBridge.Session.Turn do
   Applies one main-thread `assistant` frame. Returns the next turn and the events to forward. Only frames of a non-streaming fallback message yield events; see the module documentation.
   """
   @spec apply_assistant(t(), Assistant.t()) :: {t(), [Event.t()]}
-  def apply_assistant(%__MODULE__{} = turn, %Assistant{model: "<synthetic>"}), do: {turn, []}
-  def apply_assistant(%__MODULE__{} = turn, %Assistant{id: nil}), do: {turn, []}
+  def apply_assistant(%__MODULE__{} = turn, %Assistant{model: "<synthetic>", error: error}),
+    do: {record_error(turn, error), []}
 
-  def apply_assistant(%__MODULE__{} = turn, %Assistant{id: id} = frame) do
+  def apply_assistant(%__MODULE__{} = turn, %Assistant{id: nil, error: error}),
+    do: {record_error(turn, error), []}
+
+  def apply_assistant(%__MODULE__{} = turn, %Assistant{id: id, error: error} = frame) do
+    turn = record_error(turn, error)
+
     if MapSet.member?(turn.streamed, id) do
       {turn, []}
     else
@@ -157,6 +164,10 @@ defmodule MingaClaudeBridge.Session.Turn do
     end
   end
 
+  @doc "Returns the structured error tag reported by the latest `assistant` frame in this turn, or `nil`."
+  @spec last_error(t()) :: Assistant.error() | nil
+  def last_error(%__MODULE__{last_error: error}), do: error
+
   @doc "Returns the stop reason of the last message that reported one."
   @spec stop_reason(t()) :: StopReason.t() | nil
   def stop_reason(%__MODULE__{stop_reason: stop_reason}), do: stop_reason
@@ -174,6 +185,9 @@ defmodule MingaClaudeBridge.Session.Turn do
       converted -> converted
     end
   end
+
+  defp record_error(turn, nil), do: turn
+  defp record_error(turn, error), do: %{turn | last_error: error}
 
   defp continue_fallback(%__MODULE__{fallback: %{id: id}} = turn, id), do: turn
 

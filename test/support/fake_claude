@@ -15,16 +15,40 @@
 #   FAKE_CLAUDE_IGNORE_TERM=1      ignore SIGTERM and keep running after stdin closes
 #   FAKE_CLAUDE_VERSION=v          claude_code_version in the initialize answer (default 2.1.330)
 #   FAKE_CLAUDE_CONTROL=ignore     never answer set_model, get_context_usage, or get_usage (they answer with the 2.1.330 shapes otherwise)
+#   FAKE_CLAUDE_USAGE_ERROR=msg    answer get_usage with a control error carrying msg
 #   FAKE_CLAUDE_RATE_LIMITS=json   the rate_limits object of the get_usage answer
 #   FAKE_CLAUDE_CONTROL_DELAY=N    wait N seconds before answering each get_context_usage
 #   FAKE_CLAUDE_SIGNED_OUT=1       report the signed-out account Claude Code 2.1.330 sends ({"tokenSource":"none"})
+#   FAKE_CLAUDE_AUTH_STATUS=json   stdout for `fake_claude auth status --json`
+#   FAKE_CLAUDE_AUTH_EXIT=N        exit status for `fake_claude auth status --json` (default 0)
+#   FAKE_CLAUDE_AUTH_DELAY=N       sleep N seconds before responding to `auth status --json`
 #
 # `fake_claude --version` prints a version line and exits.
+# `fake_claude auth status --json` prints a synthetic auth status JSON payload and exits.
 
 version="${FAKE_CLAUDE_VERSION:-2.1.330}"
 
 if [ "$1" = "--version" ]; then
   printf '%s (Claude Code)\n' "$version"
+  exit 0
+fi
+
+if [ "$1" = "auth" ] && [ "$2" = "status" ] && [ "$3" = "--json" ]; then
+  if [ -n "$FAKE_CLAUDE_AUTH_DELAY" ]; then
+    sleep "$FAKE_CLAUDE_AUTH_DELAY"
+  fi
+  if [ -n "$FAKE_CLAUDE_AUTH_STATUS" ]; then
+    printf '%s\n' "$FAKE_CLAUDE_AUTH_STATUS"
+    exit "${FAKE_CLAUDE_AUTH_EXIT:-0}"
+  fi
+  if [ -n "$FAKE_CLAUDE_AUTH_EXIT" ]; then
+    exit "$FAKE_CLAUDE_AUTH_EXIT"
+  fi
+  if [ "$FAKE_CLAUDE_SIGNED_OUT" = "1" ]; then
+    printf '%s\n' '{"loggedIn":false,"authMethod":"none","apiProvider":"firstParty"}'
+  else
+    printf '%s\n' '{"loggedIn":true,"authMethod":"claude.ai","apiProvider":"firstParty","subscriptionType":"Claude Pro"}'
+  fi
   exit 0
 fi
 
@@ -130,7 +154,9 @@ while IFS= read -r line; do
       fi
       ;;
     *'"type":"control_request"'*'"subtype":"get_usage"'* | *'"subtype":"get_usage"'*'"type":"control_request"'*)
-      if [ "$FAKE_CLAUDE_CONTROL" != "ignore" ]; then
+      if [ -n "$FAKE_CLAUDE_USAGE_ERROR" ]; then
+        emit '{"type":"control_response","response":{"subtype":"error","request_id":"'"$(request_id "$line")"'","error":"'"$FAKE_CLAUDE_USAGE_ERROR"'"}}'
+      elif [ "$FAKE_CLAUDE_CONTROL" != "ignore" ]; then
         control_success "$(request_id "$line")" '{"session":{"total_cost_usd":0},"subscription_type":"max","rate_limits_available":true,"rate_limits":'"${FAKE_CLAUDE_RATE_LIMITS:-$default_rate_limits}"'}'
       fi
       ;;
