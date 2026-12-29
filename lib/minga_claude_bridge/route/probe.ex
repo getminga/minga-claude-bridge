@@ -6,7 +6,7 @@ defmodule MingaClaudeBridge.Route.Probe do
 
   ## Sign-in state
 
-  Claude Code 2.1.330 answers `initialize` whether or not it is signed in. Signed out, `account` holds only `"tokenSource": "none"` and `"apiProvider"`. Signed in through `claude auth login`, `account` carries `subscriptionType` (for example `"Claude Pro"`) and the email. `signed_in?/1` treats a missing account or `"tokenSource": "none"` as signed out. This was checked with an empty `CLAUDE_CONFIG_DIR` and no token, which never touches the user's own login.
+  Claude Code 2.1.330 answers `initialize` whether or not it is signed in. Signed out, `account` holds only `"tokenSource": "none"` and `"apiProvider"`. Signed in through `claude auth login`, `account` carries `subscriptionType` (for example `"Claude Pro"`) and the email. `explicitly_signed_out?/1` treats only `"tokenSource": "none"` or `"loggedIn": false` as signed out so missing or empty account data stays inconclusive rather than clearing models. This was checked with an empty `CLAUDE_CONFIG_DIR` and no token, which never touches the user's own login.
   """
 
   alias MingaClaudeBridge.{Launch, Session}
@@ -135,6 +135,12 @@ defmodule MingaClaudeBridge.Route.Probe do
       _passed -> {:error, :deadline}
     end
   end
+
+  @doc "Returns true only when Claude Code's `initialize` account explicitly reports a sign-out."
+  @spec explicitly_signed_out?(map() | nil) :: boolean()
+  def explicitly_signed_out?(%{"tokenSource" => "none"}), do: true
+  def explicitly_signed_out?(%{"loggedIn" => false}), do: true
+  def explicitly_signed_out?(_account), do: false
 
   @doc "Returns true when Claude Code's `initialize` account reports a sign-in."
   @spec signed_in?(map() | nil) :: boolean()

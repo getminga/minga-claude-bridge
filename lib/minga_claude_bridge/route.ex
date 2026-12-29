@@ -312,7 +312,7 @@ defmodule MingaClaudeBridge.Route do
     case Probe.run(config, env) do
       {:ok, %{account: account} = info} ->
         cond do
-          not Probe.signed_in?(account) ->
+          Probe.explicitly_signed_out?(account) ->
             {:unavailable, :not_signed_in, @sign_in_remedy}
 
           Probe.no_entitlement?(account) ->
@@ -320,7 +320,7 @@ defmodule MingaClaudeBridge.Route do
 
           true ->
             Status.put_models(config.status, info.models)
-            {:ready, ready_label(account, auth_label, config, env)}
+            {:ready, ready_label(account || %{}, auth_label, config, env)}
         end
 
       {:error, reason} ->

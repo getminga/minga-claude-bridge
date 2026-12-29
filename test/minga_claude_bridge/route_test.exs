@@ -794,6 +794,62 @@ defmodule MingaClaudeBridge.RouteTest do
       assert {{:ready, "Claude Pro"}, [%{id: "opus"}]} = Task.await(task)
       assert [%{id: "opus"}] = Route.models(status: config.status)
     end
+
+    test "successful initialize with missing or empty account stays inconclusive and keeps models",
+         %{config: config} do
+      for missing <- [nil, %{}] do
+        signed_in = %{config | auth_status: fn _cfg, _env -> {:signed_in, nil} end}
+        task = Task.async(fn -> Route.discover(signed_in, nil) end)
+        cc = started_without_init()
+
+        response =
+          case missing do
+            nil ->
+              %{"models" => [%{"value" => "sonnet", "displayName" => "Sonnet"}]}
+
+            map ->
+              %{"account" => map, "models" => [%{"value" => "sonnet", "displayName" => "Sonnet"}]}
+          end
+
+        push(cc, %{
+          "type" => "control_response",
+          "response" => %{
+            "subtype" => "success",
+            "request_id" => "minga_init",
+            "response" => Map.put(response, "claude_code_version", "2.1.330")
+          }
+        })
+
+        assert {{:ready, "Claude Code (check inconclusive)"}, [%{id: "sonnet"}]} =
+                 Task.await(task)
+
+        assert [%{id: "sonnet"}] = Route.models(status: config.status)
+      end
+    end
+
+    test "successful initialize with explicit tokenSource none still reports not_signed_in", %{
+      config: config
+    } do
+      signed_in = %{config | auth_status: fn _cfg, _env -> {:signed_in, "Claude Pro"} end}
+      task = Task.async(fn -> Route.discover(signed_in, nil) end)
+      cc = started_without_init()
+
+      push(cc, %{
+        "type" => "control_response",
+        "response" => %{
+          "subtype" => "success",
+          "request_id" => "minga_init",
+          "response" => %{
+            "account" => %{"tokenSource" => "none"},
+            "models" => [%{"value" => "sonnet", "displayName" => "Sonnet"}],
+            "claude_code_version" => "2.1.330"
+          }
+        }
+      })
+
+      assert {{:unavailable, :not_signed_in, _}, []} = Task.await(task)
+      assert Route.models(status: config.status) == []
+    end
   end
 
   describe "billing_error classification during turns" do
