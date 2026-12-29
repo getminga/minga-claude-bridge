@@ -35,21 +35,63 @@ defmodule MingaClaudeBridge.Route do
 
   @install_remedy "Claude Code is not installed. Install it from https://claude.com/claude-code, then run `claude auth login`."
   @sign_in_remedy "Claude Code is not signed in. Run `claude auth login` in a terminal, then try again."
+  @no_subscription_remedy "Your Claude account does not have an active Claude Code subscription. Manage your subscription, then re-check."
+  @hidden_reasons [:not_signed_in, :no_subscription]
 
   # Callbacks
 
   @impl true
-  def models(config) do
-    config = Config.load(config)
+  def models(config), do: config |> Config.load() |> models_from_config()
 
+  defp models_from_config(%Config{} = config) do
     # Never start Claude Code here: Minga lists models during registration.
-    # Availability probes record the real list.
+    # Availability probes record the real list (or `[]` after a confirmed unusable check).
     case Status.models(config.status) do
       [_ | _] = entries ->
         entries |> to_models(Status.context_windows(config.status)) |> with_fallback()
 
-      _none ->
+      [] ->
+        []
+
+      nil ->
         Mapping.fallback_models()
+    end
+  end
+
+  @doc """
+  Checks readiness and returns the route's visible catalog in one step for Minga's `InferenceRoute.discover/2` callback.
+
+  Runs a fresh probe (bypassing the short TTL cache) unless an active plan limit with a future reset time is in force, so explicit re-checks detect recovery without restarting Minga. Returns `[]` only for confirmed signed-out or no-subscription results, and `:keep_models` for transient failures and plan limits.
+  """
+  @spec discover(keyword() | Config.t(), Credential.t() | nil) ::
+          {MingaAgent.InferenceRoute.availability(),
+           [MingaAgent.InferenceRoute.Model.t()] | :keep_models}
+  def discover(config, credential) when is_list(config),
+    do: discover(Config.load(config), credential)
+
+  def discover(%Config{} = config, credential) do
+    env = credential_env(credential)
+    key = credential_key(env)
+
+    case limited(config) do
+      {:unavailable, _kind, _remedy} = limited ->
+        {limited, :keep_models}
+
+      :not_limited ->
+        availability = probe_availability(config, env)
+        Status.put(config.status, key, availability)
+
+        case availability do
+          {:ready, _label} ->
+            start_measurement(config, env, key)
+            {availability, models_from_config(config)}
+
+          {:unavailable, reason, _remedy} when reason in @hidden_reasons ->
+            {availability, []}
+
+          {:unavailable, _transient, _remedy} ->
+            {availability, :keep_models}
+        end
     end
   end
 
@@ -71,6 +113,8 @@ defmodule MingaClaudeBridge.Route do
        "CLAUDE_BRIDGE_CLI must be the absolute path of an executable `claude`. Fix or unset it."}
 
   def classify_error(:not_signed_in), do: {:auth_failed, @sign_in_remedy}
+
+  def classify_error(:no_subscription), do: {:auth_failed, @no_subscription_remedy}
 
   def classify_error({:rate_limited, resets_at}),
     do: {:rate_limited, Status.limit_remedy(resets_at)}
@@ -241,18 +285,55 @@ defmodule MingaClaudeBridge.Route do
   # Availability
 
   defp probe_availability(config, env) do
+    case Probe.auth_status(config, env) do
+      :signed_out ->
+        {:unavailable, :not_signed_in, @sign_in_remedy}
+
+      {:no_subscription, :explicit} ->
+        {:unavailable, :no_subscription, @no_subscription_remedy}
+
+      {:error, :claude_not_found} = error ->
+        unavailable(elem(error, 1))
+
+      {:error, {kind, _detail} = reason}
+      when kind in [:invalid_cli_override, :forbidden_env, :invalid_env] ->
+        unavailable(reason)
+
+      {:signed_in, auth_label} ->
+        probe_initialize(config, env, auth_label)
+
+      _inconclusive_or_skip_or_transient ->
+        probe_initialize(config, env, nil)
+    end
+  end
+
+  defp probe_initialize(config, env, auth_label) do
     case Probe.run(config, env) do
       {:ok, %{account: account} = info} ->
-        Status.put_models(config.status, info.models)
+        cond do
+          not Probe.signed_in?(account) ->
+            {:unavailable, :not_signed_in, @sign_in_remedy}
 
-        if Probe.signed_in?(account),
-          do:
-            {:ready,
-             Probe.plan_label(account, Status.usage_label(config.status, credential_key(env)))},
-          else: {:unavailable, :not_signed_in, @sign_in_remedy}
+          Probe.no_entitlement?(account) ->
+            {:unavailable, :no_subscription, @no_subscription_remedy}
+
+          true ->
+            Status.put_models(config.status, info.models)
+            {:ready, ready_label(account, auth_label, config, env)}
+        end
 
       {:error, reason} ->
         unavailable(reason)
+    end
+  end
+
+  defp ready_label(account, auth_label, config, env) do
+    case Probe.plan_label(
+           account,
+           auth_label || Status.usage_label(config.status, credential_key(env))
+         ) do
+      "Claude Code" -> Probe.inconclusive_label()
+      label -> label
     end
   end
 
@@ -275,10 +356,8 @@ defmodule MingaClaudeBridge.Route do
       {:unavailable, :claude_failed,
        "Claude Code failed to start (#{failure_tag(reason)}). Run `claude` in a terminal to see why."}
 
-  # Names why a get_usage check failed, for the log: the control error's message is Claude Code's own text.
-  defp usage_failure({:control_error, message}) when is_binary(message),
-    do: "control error: #{message}"
-
+  # Log only safe failure tags, never raw Claude Code messages or probe payloads.
+  defp usage_failure({:control_error, _message}), do: "control_error"
   defp usage_failure(reason), do: failure_tag(reason)
 
   defp failure_tag({tag, _detail}) when is_atom(tag), do: Atom.to_string(tag)
@@ -322,10 +401,10 @@ defmodule MingaClaudeBridge.Route do
 
     case plan(config, conversation_id, request, history_request, tools) do
       {:continue, session, session_request} ->
-        send_request(config, session, session_request, record, fn -> :ok end)
+        send_request(config, session, session_request, key, record, fn -> :ok end)
 
       :fresh ->
-        start_fresh(config, conversation_id, request, effort, tools, record)
+        start_fresh(config, conversation_id, request, effort, tools, key, record)
     end
   end
 
@@ -354,7 +433,7 @@ defmodule MingaClaudeBridge.Route do
 
   defp continue_request(_continuation, _phase, _tools), do: :fresh
 
-  defp start_fresh(config, conversation_id, request, effort, tools, record) do
+  defp start_fresh(config, conversation_id, request, effort, tools, key, record) do
     stop_conversation(config, conversation_id)
 
     opts =
@@ -369,7 +448,7 @@ defmodule MingaClaudeBridge.Route do
     case DynamicSupervisor.start_child(config.supervisor, {Session, opts}) do
       {:ok, session} ->
         prompt = SessionRequest.prompt(Mapping.fresh_prompt(request.messages), tools)
-        send_request(config, session, prompt, record, fn -> :ok end)
+        send_request(config, session, prompt, key, record, fn -> :ok end)
 
       {:error, reason} ->
         {:ok, failed(reason)}
@@ -378,6 +457,7 @@ defmodule MingaClaudeBridge.Route do
 
   defp isolated(request, config) do
     effort = Mapping.effort(request)
+    key = credential_key(credential_env(request.credential))
 
     opts =
       session_opts(config, request, effort, [],
@@ -388,7 +468,7 @@ defmodule MingaClaudeBridge.Route do
     case Session.start(opts) do
       {:ok, session} ->
         prompt = SessionRequest.prompt(Mapping.fresh_prompt(request.messages), [])
-        send_request(config, session, prompt, nil, fn -> stop_session(session) end)
+        send_request(config, session, prompt, key, nil, fn -> stop_session(session) end)
 
       {:error, reason} ->
         {:ok, failed(reason)}
@@ -415,10 +495,10 @@ defmodule MingaClaudeBridge.Route do
     ] ++ config.session_opts
   end
 
-  defp send_request(config, session, session_request, record, cleanup) do
+  defp send_request(config, session, session_request, key, record, cleanup) do
     case Session.request(session, session_request, self()) do
       {:ok, ref} ->
-        {:ok, response(config, session, ref, record, cleanup)}
+        {:ok, response(config, session, ref, key, record, cleanup)}
 
       {:error, reason} ->
         if record, do: record.(session, :failed)
@@ -431,11 +511,11 @@ defmodule MingaClaudeBridge.Route do
       {:ok, failed({:claude_exited, :session_down})}
   end
 
-  defp response(config, session, ref, record, cleanup) do
+  defp response(config, session, ref, key, record, cleanup) do
     events =
       Stream.resource(
         fn -> %{monitor: Process.monitor(session), text: [], calls: [], done: false} end,
-        &next_event(&1, config, session, ref, record),
+        &next_event(&1, config, session, ref, key, record),
         fn acc ->
           Process.demonitor(acc.monitor, [:flush])
           cleanup.()
@@ -454,14 +534,14 @@ defmodule MingaClaudeBridge.Route do
     %Response{events: events, cancel: cancel}
   end
 
-  defp next_event(%{done: true} = acc, _config, _session, _ref, _record), do: {:halt, acc}
+  defp next_event(%{done: true} = acc, _config, _session, _ref, _key, _record), do: {:halt, acc}
 
-  defp next_event(acc, config, session, ref, record) do
+  defp next_event(acc, config, session, ref, key, record) do
     monitor = acc.monitor
 
     receive do
       {^ref, {:finish, reason}} ->
-        reason = finish_reason(reason, config)
+        reason = finish_reason(reason, config, key)
 
         if record, do: record.(session, outcome(reason, acc))
 
@@ -486,7 +566,12 @@ defmodule MingaClaudeBridge.Route do
   defp outcome(reason, acc),
     do: {:completed, IO.iodata_to_binary(acc.text), Enum.reverse(acc.calls), reason}
 
-  defp finish_reason({:error, {:claude_error, _subtype, text}} = error, config)
+  defp finish_reason({:error, :no_subscription} = error, config, key) do
+    Status.no_subscription(config.status, key, @no_subscription_remedy)
+    error
+  end
+
+  defp finish_reason({:error, {:claude_error, _subtype, text}} = error, config, _key)
        when is_binary(text) do
     case Status.latest_rate_limit(config.status) do
       %RateLimit{status: :rejected, resets_at: resets_at} -> {:error, {:rate_limited, resets_at}}
@@ -494,7 +579,7 @@ defmodule MingaClaudeBridge.Route do
     end
   end
 
-  defp finish_reason(reason, _config), do: reason
+  defp finish_reason(reason, _config, _key), do: reason
 
   defp rate_limit_text?(text),
     do: text =~ ~r/(usage|rate|plan|weekly|session) limit|hit your limit/i

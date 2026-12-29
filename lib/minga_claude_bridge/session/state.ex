@@ -41,6 +41,7 @@ defmodule MingaClaudeBridge.Session.State do
   """
 
   alias MingaClaudeBridge.{MCP, ToolCalls}
+  alias MingaClaudeBridge.Route.AuthStatus
   alias MingaClaudeBridge.Session.{Event, Request, Turn}
   alias MingaClaudeBridge.Wire
 
@@ -566,16 +567,22 @@ defmodule MingaClaudeBridge.Session.State do
 
   # Turn end
 
-  defp finish_reason(_turn, %Result{is_error: true} = result), do: {:error, claude_error(result)}
+  defp finish_reason(turn, %Result{is_error: true} = result),
+    do: {:error, claude_error(result, Turn.last_error(turn))}
 
-  defp finish_reason(_turn, %Result{subtype: subtype} = result) when subtype != :success,
-    do: {:error, claude_error(result)}
+  defp finish_reason(turn, %Result{subtype: subtype} = result) when subtype != :success,
+    do: {:error, claude_error(result, Turn.last_error(turn))}
 
   defp finish_reason(turn, %Result{stop_reason: stop_reason}),
     do: stop_finish(Turn.stop_reason(turn) || stop_reason)
 
-  defp claude_error(%Result{subtype: subtype, result: text, errors: errors}),
-    do: {:claude_error, subtype, text || Enum.join(errors, "\n")}
+  defp claude_error(%Result{subtype: subtype, result: text, errors: errors}, assistant_error) do
+    message = text || Enum.join(errors, "\n")
+
+    if assistant_error == :billing_error and AuthStatus.no_subscription_text?(message),
+      do: :no_subscription,
+      else: {:claude_error, subtype, message}
+  end
 
   defp stop_finish(reason) when reason in [:max_tokens, :model_context_window_exceeded],
     do: :length
