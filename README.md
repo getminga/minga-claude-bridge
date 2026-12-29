@@ -17,7 +17,7 @@ You need Claude Code 2.1.330 or newer and a recent Minga; see [Supported version
 2. Add the extension to your Minga config:
 
    ```elixir
-   extension :claude_bridge, hex: "minga_claude_bridge", app: :minga_claude_bridge, version: "~> 0.1"
+   extension :claude_bridge, hex: "minga_claude_bridge", app: :minga_claude_bridge, version: "~> 0.2"
    ```
 
    Minga needs `app:` because the extension name (`claude_bridge`) differs from the Hex package name. To track the latest unreleased code instead, install from git:

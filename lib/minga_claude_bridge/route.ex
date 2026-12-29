@@ -63,6 +63,7 @@ defmodule MingaClaudeBridge.Route do
 
   Runs a fresh probe (bypassing the short TTL cache) unless an active plan limit with a future reset time is in force, so explicit re-checks detect recovery without restarting Minga. Returns `[]` only for confirmed signed-out or no-subscription results, and `:keep_models` for transient failures and plan limits.
   """
+  @impl true
   @spec discover(keyword() | Config.t(), Credential.t() | nil) ::
           {MingaAgent.InferenceRoute.availability(),
            [MingaAgent.InferenceRoute.Model.t()] | :keep_models}

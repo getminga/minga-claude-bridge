@@ -4,6 +4,13 @@ All notable changes to `minga_claude_bridge` are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-29
+
+### Changed
+
+- On Minga builds that support model discovery, `/model` hides the bridge's models when Claude Code confirms that you are signed out or that your account has no active subscription. Temporary failures and plan limits leave the model list intact. Re-check after signing in or restoring your subscription to get the models back without restarting Minga (#23).
+- The bridge now builds and tests against Minga SDK 0.2.2 or later in the 0.2 series. The SDK is not installed with the extension.
+
 ### Fixed
 
 - Claude Code no longer looks signed out when Minga starts without `USER` or `LOGNAME`. The bridge fills a missing value from the operating-system user; a value in `routes.claude_bridge.env` still wins.
@@ -31,4 +38,5 @@ Requires Minga with model routes and plan usage (jsmestad/minga#3734 and #3756),
 - The usage refresh after a turn now runs under the bridge's task supervisor and stops with the extension.
 - A plan label learned from usage now only updates the readiness of the credential it was read with.
 
+[0.2.0]: https://hex.pm/packages/minga_claude_bridge/0.2.0
 [0.1.0]: https://hex.pm/packages/minga_claude_bridge/0.1.0

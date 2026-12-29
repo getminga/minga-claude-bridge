@@ -1,7 +1,7 @@
 defmodule MingaClaudeBridge.MixProject do
   use Mix.Project
 
-  @version "0.1.0"
+  @version "0.2.0"
   @source_url "https://github.com/jsmestad/minga-claude-bridge"
 
   def project do
@@ -54,7 +54,7 @@ defmodule MingaClaudeBridge.MixProject do
       # stay out of the package's runtime dependencies: with it, Mix.install in the editor would
       # compile stubs that shadow Minga's real modules. Hex leaves `only: [:dev, :test]` deps out
       # of the package metadata.
-      {:minga_sdk, "~> 0.1", only: [:dev, :test], runtime: false},
+      {:minga_sdk, "~> 0.2.2", only: [:dev, :test], runtime: false},
       {:stream_data, "~> 1.1", only: [:dev, :test]},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
       {:ex_doc, "~> 0.40", only: :dev, runtime: false}

@@ -17,7 +17,7 @@ The bridge compiles against `minga_sdk`. Publish the SDK first, from `sdk/` in j
 3. **Check the `minga_sdk` dependency.** It must stay the Hex line with `only: [:dev, :test]`:
 
    ```elixir
-   {:minga_sdk, "~> 0.1", only: [:dev, :test], runtime: false},
+   {:minga_sdk, "~> 0.2.2", only: [:dev, :test], runtime: false},
    ```
 
    Minga provides the real modules at runtime. Without `only`, `minga_sdk` becomes a runtime dependency, and installing the bridge in Minga compiles SDK stubs that shadow Minga's modules. If the bridge needs a newer SDK, publish that SDK first and raise the requirement here.
@@ -43,7 +43,7 @@ The bridge compiles against `minga_sdk`. Publish the SDK first, from `sdk/` in j
 6. **Verify the install.** In a Minga without a checkout of either repo, declare only:
 
    ```elixir
-   extension :claude_bridge, hex: "minga_claude_bridge", app: :minga_claude_bridge, version: "~> 0.1"
+   extension :claude_bridge, hex: "minga_claude_bridge", app: :minga_claude_bridge, version: "~> 0.2"
    ```
 
    `:extensions` lists `claude_bridge [running] (hex: minga_claude_bridge)`, `/model` shows "Claude (subscription)", and a prompt streams a reply. Record the commands and output in the release PR.
