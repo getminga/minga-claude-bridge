@@ -4,6 +4,12 @@ All notable changes to `minga_claude_bridge` are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-29
+
+### Fixed
+
+- Minga no longer hides Claude subscription models just because Claude Code returns missing or empty account details after reporting that you are signed in. If the bridge can't identify the plan, it keeps the models visible and shows “Claude Code (check inconclusive)” ([#24](https://github.com/getminga/minga-claude-bridge/pull/24)).
+
 ## [0.2.0] - 2026-12-29
 
 ### Changed
@@ -38,5 +44,6 @@ Requires Minga with model routes and plan usage (jsmestad/minga#3734 and #3756),
 - The usage refresh after a turn now runs under the bridge's task supervisor and stops with the extension.
 - A plan label learned from usage now only updates the readiness of the credential it was read with.
 
+[0.2.1]: https://hex.pm/packages/minga_claude_bridge/0.2.1
 [0.2.0]: https://hex.pm/packages/minga_claude_bridge/0.2.0
 [0.1.0]: https://hex.pm/packages/minga_claude_bridge/0.1.0

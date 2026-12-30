@@ -5,7 +5,7 @@ defmodule MingaClaudeBridge.Version do
   Minga compiles extensions in a standalone BEAM where Mix is not running, so library code must not read the Mix project configuration. `mix.exs` repeats the version; a test checks that both agree and that no library module references Mix.
   """
 
-  @version "0.2.0"
+  @version "0.2.1"
 
   @doc "The bridge's version string."
   @spec version() :: String.t()
