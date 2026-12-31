@@ -7,6 +7,7 @@ defmodule MingaClaudeBridge.Wire.SystemInit do
   `permission_mode` decodes the SDK's `PermissionMode` values to atoms (`acceptEdits` becomes `:accept_edits`, and so on). An unknown mode decodes to `{:other, string}`.
   """
 
+  alias MingaClaudeBridge.Wire
   alias MingaClaudeBridge.Wire.Field
 
   @type mcp_server :: %{name: String.t(), status: String.t() | nil}
@@ -51,7 +52,7 @@ defmodule MingaClaudeBridge.Wire.SystemInit do
   }
 
   @doc "Decodes a `system`/`init` frame."
-  @spec from_wire(Field.json_map()) :: {:ok, t()} | :error
+  @spec from_wire(Wire.json_map()) :: {:ok, t()} | :error
   def from_wire(map) do
     with {:ok, session_id} <- Field.string(map, "session_id"),
          {:ok, tools} <- Field.string_list(map, "tools"),

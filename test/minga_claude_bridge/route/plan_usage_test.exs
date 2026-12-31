@@ -65,7 +65,7 @@ defmodule MingaClaudeBridge.Route.PlanUsageTest do
 
     assert DateTime.to_unix(resets_at) == 1_900_000_000
 
-    assert %{"seven_day" => %PlanWindow{utilization: 0.0, status: :warning}} =
+    assert %{"seven_day" => %PlanWindow{utilization: +0.0, status: :warning}} =
              PlanUsage.apply_rate_limit(%{}, %RateLimit{
                status: :allowed_warning,
                rate_limit_type: :seven_day

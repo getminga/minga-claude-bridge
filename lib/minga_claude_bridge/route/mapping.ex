@@ -135,7 +135,7 @@ defmodule MingaClaudeBridge.Route.Mapping do
   def model(entry), do: model(entry, %{})
 
   @doc """
-  Converts a model entry using measured context windows (model id to tokens, see `MingaClaudeBridge.Route.Probe.measure/3`). A model without a measurement gets #{200_000} tokens.
+  Converts a model entry using the token counts by model id from `MingaClaudeBridge.Route.Probe.context_windows/3`. A model without a measurement gets #{200_000} tokens.
   """
   @spec model(map(), %{String.t() => pos_integer()}) :: {:ok, Model.t()} | :error
   def model(%{"value" => id} = entry, windows) when is_binary(id) and id != "" do

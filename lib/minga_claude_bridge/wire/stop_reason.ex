@@ -5,6 +5,7 @@ defmodule MingaClaudeBridge.Wire.StopReason do
   Known values decode to atoms. A value this module does not know decodes to `{:other, string}` instead of failing, because the API adds stop reasons over time.
   """
 
+  alias MingaClaudeBridge.Wire
   alias MingaClaudeBridge.Wire.Field
 
   @type t ::
@@ -28,6 +29,6 @@ defmodule MingaClaudeBridge.Wire.StopReason do
   }
 
   @doc "Reads an optional `stop_reason` field."
-  @spec field(Field.json_map(), String.t()) :: {:ok, t() | nil} | :error
+  @spec field(Wire.json_map(), String.t()) :: {:ok, t() | nil} | :error
   def field(map, key), do: Field.optional_enum(map, key, @table)
 end

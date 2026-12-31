@@ -7,6 +7,7 @@ defmodule MingaClaudeBridge.Wire.Result do
   `usage` holds the token totals for the turn.
   """
 
+  alias MingaClaudeBridge.Wire
   alias MingaClaudeBridge.Wire.{Field, StopReason, Usage}
 
   @type subtype ::
@@ -53,7 +54,7 @@ defmodule MingaClaudeBridge.Wire.Result do
   }
 
   @doc "Decodes a `result` frame."
-  @spec from_wire(Field.json_map()) :: {:ok, t()} | :error
+  @spec from_wire(Wire.json_map()) :: {:ok, t()} | :error
   def from_wire(map) do
     with {:ok, subtype} <- Field.enum(map, "subtype", @subtypes),
          {:ok, is_error} <- Field.boolean(map, "is_error"),

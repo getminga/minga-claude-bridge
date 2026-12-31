@@ -14,6 +14,7 @@ defmodule MingaClaudeBridge.Wire.RateLimit do
   The SDK types do not state the unit of `resetsAt`. pi-claude-bridge treats it as Unix seconds based on observed CLI output, and this module documents it the same way. The SDK types also do not state whether `utilization` is a 0..1 fraction or a percentage; the value is passed through as a number.
   """
 
+  alias MingaClaudeBridge.Wire
   alias MingaClaudeBridge.Wire.Field
 
   @type status :: :allowed | :allowed_warning | :rejected | {:other, String.t()}
@@ -54,7 +55,7 @@ defmodule MingaClaudeBridge.Wire.RateLimit do
   }
 
   @doc "Decodes a `rate_limit_event` frame."
-  @spec from_wire(Field.json_map()) :: {:ok, t()} | :error
+  @spec from_wire(Wire.json_map()) :: {:ok, t()} | :error
   def from_wire(map) do
     with {:ok, info} <- Field.map(map, "rate_limit_info"),
          {:ok, status} <- Field.enum(info, "status", @statuses),

@@ -7,6 +7,7 @@ defmodule MingaClaudeBridge.Wire.Assistant do
   `error` decodes the SDK's `SDKAssistantMessageError` values to atoms. An unknown value decodes to `{:other, string}`.
   """
 
+  alias MingaClaudeBridge.Wire
   alias MingaClaudeBridge.Wire.{Block, Field, StopReason, Usage}
 
   @type error ::
@@ -67,7 +68,7 @@ defmodule MingaClaudeBridge.Wire.Assistant do
   }
 
   @doc "Decodes an `assistant` frame."
-  @spec from_wire(Field.json_map()) :: {:ok, t()} | :error
+  @spec from_wire(Wire.json_map()) :: {:ok, t()} | :error
   def from_wire(map) do
     with {:ok, message} <- Field.map(map, "message"),
          {:ok, content} <- Block.content_from_wire(Map.get(message, "content")),

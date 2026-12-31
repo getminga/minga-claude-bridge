@@ -13,13 +13,14 @@ defmodule MingaClaudeBridge.Wire.ControlRequest do
   `request_id` is chosen by the sender and echoed by the matching `control_response` and any `control_cancel_request`.
   """
 
+  alias MingaClaudeBridge.Wire
   alias MingaClaudeBridge.Wire.Field
 
-  @type mcp_message :: %{server_name: String.t(), message: Field.json_map()}
+  @type mcp_message :: %{server_name: String.t(), message: Wire.json_map()}
 
   @type can_use_tool :: %{
           tool_name: String.t(),
-          input: Field.json_map(),
+          input: Wire.json_map(),
           tool_use_id: String.t() | nil
         }
 
@@ -42,7 +43,7 @@ defmodule MingaClaudeBridge.Wire.ControlRequest do
   defstruct [:request_id, :request]
 
   @doc "Decodes a `control_request` frame."
-  @spec from_wire(Field.json_map()) :: {:ok, t()} | :error
+  @spec from_wire(Wire.json_map()) :: {:ok, t()} | :error
   def from_wire(map) do
     with {:ok, request_id} <- Field.string(map, "request_id"),
          {:ok, request} <- Field.map(map, "request"),

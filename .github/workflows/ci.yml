@@ -15,7 +15,7 @@ jobs:
     env:
       MIX_ENV: test
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Erlang/OTP and Elixir
         id: beam
@@ -25,7 +25,7 @@ jobs:
           version-type: strict
 
       - name: Cache deps and _build
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             deps
@@ -41,22 +41,20 @@ jobs:
         run: mix format --check-formatted
 
       - name: Compile
-        run: mix compile --warnings-as-errors
+        run: mix compile --force --warnings-as-errors
 
       - name: Credo
         run: mix credo --strict
 
       - name: Test
-        run: mix test
+        run: mix test --warnings-as-errors
 
       # ex_doc is a dev-only dependency, so the docs build in the dev environment.
       - name: Docs
-        run: mix docs
+        run: mix docs --warnings-as-errors
         env:
           MIX_ENV: dev
 
-      # Builds the Hex package without publishing it. The minga_sdk git dependency is
-      # `only: [:dev, :test]`, so Hex leaves it out of the package and accepts the build.
-      # The step fails when a listed package file is missing or a runtime git dependency appears.
+      # Build the Hex package without publishing it.
       - name: Hex package
         run: mix hex.build --unpack -o "$RUNNER_TEMP/hex-package"

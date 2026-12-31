@@ -5,7 +5,7 @@ defmodule MingaClaudeBridge.Status do
     * Availability results are cached per credential for a short time, so opening `/model` repeatedly does not start Claude Code every time.
     * Sessions send their `rate_limit_event`s here. A `rejected` status reports the route as `{:unavailable, :rate_limited, remedy}` with the reset time; the next allowed status reports it ready again with the last plan label.
     * Plan windows (`MingaAgent.InferenceRoute.PlanWindow`) come from `get_usage` answers (`put_usage/2`) and rate-limit events, merged by `MingaClaudeBridge.Route.PlanUsage`. Every change is reported with `Minga.Extension.ModelRoutes.report_usage/2`.
-    * The models of the last probe and the measured context windows feed `MingaClaudeBridge.Route.models/1`. Windows are cached per credential and model with their measurement time.
+    * The route lists models using the last probe's model list and measured context windows. Windows are cached per credential and model with their measurement time.
     * Background measurements run under a `Task.Supervisor`, at most one per credential at a time (`start_measurement/3`).
 
   Reports go through the reporter `MingaClaudeBridge` received when it registered the route. The reporter and both report functions are options so tests can observe reports.

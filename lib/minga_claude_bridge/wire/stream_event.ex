@@ -17,6 +17,7 @@ defmodule MingaClaudeBridge.Wire.StreamEvent do
   `parent_tool_use_id` is `nil` for the main conversation. A non-nil value marks a subagent stream.
   """
 
+  alias MingaClaudeBridge.Wire
   alias MingaClaudeBridge.Wire.{Block, Field, StopReason, Usage}
 
   @type delta ::
@@ -24,7 +25,7 @@ defmodule MingaClaudeBridge.Wire.StreamEvent do
           | {:thinking_delta, String.t()}
           | {:input_json_delta, String.t()}
           | {:signature_delta, String.t()}
-          | {:citations_delta, Field.json_map()}
+          | {:citations_delta, Wire.json_map()}
           | {:unknown_delta, String.t()}
 
   @type message_start :: %{id: String.t() | nil, model: String.t() | nil, usage: Usage.t() | nil}
@@ -57,7 +58,7 @@ defmodule MingaClaudeBridge.Wire.StreamEvent do
   defstruct [:event, :parent_tool_use_id, :session_id, :uuid]
 
   @doc "Decodes a `stream_event` frame."
-  @spec from_wire(Field.json_map()) :: {:ok, t()} | :error
+  @spec from_wire(Wire.json_map()) :: {:ok, t()} | :error
   def from_wire(map) do
     with {:ok, event_map} <- Field.map(map, "event"),
          {:ok, event} <- event(event_map),

@@ -5,6 +5,7 @@ defmodule MingaClaudeBridge.Wire.User do
   String content decodes to a single `{:text, text}` block, so callers always see a block list.
   """
 
+  alias MingaClaudeBridge.Wire
   alias MingaClaudeBridge.Wire.{Block, Field}
 
   @type t :: %__MODULE__{
@@ -19,7 +20,7 @@ defmodule MingaClaudeBridge.Wire.User do
   defstruct [:content, :parent_tool_use_id, :session_id, :uuid, synthetic: false]
 
   @doc "Decodes a `user` frame."
-  @spec from_wire(Field.json_map()) :: {:ok, t()} | :error
+  @spec from_wire(Wire.json_map()) :: {:ok, t()} | :error
   def from_wire(map) do
     with {:ok, message} <- Field.map(map, "message"),
          {:ok, content} <- Block.content_from_wire(Map.get(message, "content")),

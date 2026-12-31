@@ -68,6 +68,9 @@ defmodule MingaClaudeBridge.Wire do
   @typedoc "One encoded frame: a JSON object followed by a newline."
   @type line :: String.t()
 
+  @typedoc "A decoded JSON object with string keys."
+  @type json_map :: %{optional(String.t()) => term()}
+
   @typedoc "A JSON-RPC 2.0 request id."
   @type jsonrpc_id :: String.t() | integer()
 

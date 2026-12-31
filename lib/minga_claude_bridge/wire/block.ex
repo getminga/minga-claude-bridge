@@ -7,6 +7,7 @@ defmodule MingaClaudeBridge.Wire.Block do
   In `content_block_start`, a `tool_use` block carries an empty `input`; the arguments follow as `input_json_delta` fragments. A `thinking` block there carries an empty `thinking` and the text follows as `thinking_delta` fragments.
   """
 
+  alias MingaClaudeBridge.Wire
   alias MingaClaudeBridge.Wire.Field
 
   @typedoc "Content of a `tool_result` block: a string or nested content blocks."
@@ -19,7 +20,7 @@ defmodule MingaClaudeBridge.Wire.Block do
           | {:tool_use, id :: String.t(), name :: String.t(), input :: map()}
           | {:tool_result, tool_use_id :: String.t(), content :: tool_result_content(),
              is_error :: boolean()}
-          | {:other, Field.json_map()}
+          | {:other, Wire.json_map()}
 
   @doc "Decodes one wire content block."
   @spec from_wire(term()) :: {:ok, t()} | :error
@@ -66,7 +67,7 @@ defmodule MingaClaudeBridge.Wire.Block do
   def content_from_wire(_other), do: :error
 
   @doc "Encodes one content block as a JSON-ready map."
-  @spec to_wire(t()) :: Field.json_map()
+  @spec to_wire(t()) :: Wire.json_map()
   def to_wire({:text, text}), do: %{"type" => "text", "text" => text}
 
   def to_wire({:thinking, thinking, nil}), do: %{"type" => "thinking", "thinking" => thinking}
