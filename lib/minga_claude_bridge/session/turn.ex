@@ -14,13 +14,14 @@ defmodule MingaClaudeBridge.Session.Turn do
 
   ## Non-streaming fallback
 
-  When a stream stalls, Claude Code can ask again without streaming. The reply then arrives only as `assistant` frames (usually one per content block) under a message id that no `message_start` announced. `apply_assistant/2` forwards such frames: text and thinking become events, and `tool_use` blocks become tool calls. An open streamed message is dropped first, because Claude Code abandoned it. `assistant` frames of a message that was streamed, frames without an id, and `<synthetic>` frames (Claude Code's own error and notice reports) yield nothing. A fallback message has no `message_stop`; `end_fallback/1` ends it.
+  When a stream stalls, Claude Code can ask again without streaming. The reply then arrives only as `assistant` frames (usually one per content block) under a message id that no `message_start` announced. `apply_assistant/2` forwards text and thinking and accumulates proposed tool calls. An open streamed message is dropped first, because Claude Code abandoned it. `assistant` frames of a message that was streamed, frames without an id, and `<synthetic>` frames (Claude Code's own error and notice reports) yield nothing. A fallback message has no `message_stop`; `dispatch_fallback/2` confirms the proposals when Claude Code sends a matching MCP request.
 
   ## Usage
 
   Usage is the sum over the messages that reached `message_stop`. Each message's counts come from `message_start`, and `message_delta` overrides the counts it carries (usually `output_tokens`). `usage/1` returns `nil` when every count is zero, which is what Claude Code's `<synthetic>` messages report.
   """
 
+  alias MingaClaudeBridge.MCP.CallRequest
   alias MingaClaudeBridge.Session.Event
   alias MingaClaudeBridge.Wire.{Assistant, StopReason, Usage}
 
@@ -73,7 +74,8 @@ defmodule MingaClaudeBridge.Session.Turn do
        | message: {:open, merge_usage(@zero, usage)},
          blocks: %{},
          tool_calls: [],
-         streamed: streamed
+         streamed: streamed,
+         fallback: nil
      }, []}
   end
 
@@ -112,6 +114,8 @@ defmodule MingaClaudeBridge.Session.Turn do
   Returns `{:tool_calls, calls, turn}` when the message completed one or more `tool_use` blocks, with the calls in stream order, and `{:no_tool_calls, turn}` otherwise. Blocks that never stopped are dropped.
   """
   @spec stop_message(t()) :: {:tool_calls, [Event.tool_call()], t()} | {:no_tool_calls, t()}
+  def stop_message(%__MODULE__{fallback: %{}} = turn), do: {:no_tool_calls, turn}
+
   def stop_message(%__MODULE__{} = turn) do
     usage =
       case turn.message do
@@ -148,6 +152,22 @@ defmodule MingaClaudeBridge.Session.Turn do
       |> add_fallback_blocks(frame)
     end
   end
+
+  @doc """
+  Confirms the fallback message's batch when Claude Code dispatches one of its proposed tool calls.
+  """
+  @spec dispatch_fallback(t(), CallRequest.t()) ::
+          {:tool_calls, [Event.tool_call()], t()} | :unmatched
+  def dispatch_fallback(%__MODULE__{fallback: %{}, tool_calls: calls} = turn, %CallRequest{
+        tool_use_id: id,
+        name: name
+      }) do
+    if Enum.any?(calls, &match?(%{id: ^id, name: ^name}, &1)),
+      do: end_fallback(turn),
+      else: :unmatched
+  end
+
+  def dispatch_fallback(%__MODULE__{}, %CallRequest{}), do: :unmatched
 
   @doc """
   Ends the open non-streaming fallback message, if any. Returns `{:tool_calls, calls, turn}` when it completed `tool_use` blocks and `{:no_tool_calls, turn}` otherwise. Its usage is added to the turn's usage.

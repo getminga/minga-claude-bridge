@@ -19,7 +19,7 @@ defmodule MingaClaudeBridge.Route.Mapping do
 
   ## Fresh sessions (lossy import)
 
-  `fresh_prompt/1` imports earlier history as one structured transcript text block in front of the newest user input. The import is lossy: thinking and images of earlier messages are left out, and Claude Code sees earlier tool calls and results as text, not as its own tool use. Importing a session JSONL file for `--resume` would keep them; that is a follow-up.
+  `fresh_prompt/1` carries over earlier history as a transcript with inline images. The transcript comes before the newest user input or, if there is none, before an instruction to continue. It preserves the text and images from earlier tool calls and results as history rather than recreating active tool calls. Earlier thinking is omitted.
   """
 
   alias MingaAgent.InferenceRoute.{Message, Model, Request, ToolCall, ToolDeclaration, Usage}
@@ -108,7 +108,7 @@ defmodule MingaClaudeBridge.Route.Mapping do
   end
 
   @doc """
-  Builds the first prompt of a fresh session: the earlier history as one transcript block, then the newest user input. When the history ends with tool results instead of a user message, the transcript is followed by an instruction to continue.
+  Builds the first prompt of a fresh session: the earlier history as a transcript with inline images, then the newest user input. When the history ends with tool results or an assistant message instead of a user message, the transcript is followed by an instruction to continue. Tool calls and results are historical records, not active MCP calls.
   """
   @spec fresh_prompt([Message.t()]) :: [Block.t()]
   def fresh_prompt(messages) do
@@ -216,21 +216,20 @@ defmodule MingaClaudeBridge.Route.Mapping do
 
   defp user_block({:text, text}), do: [{:text, text}]
 
-  defp user_block({:image, media_type, data}) do
-    [
-      {:other,
-       %{
-         "type" => "image",
-         "source" => %{
-           "type" => "base64",
-           "media_type" => media_type,
-           "data" => Base.encode64(data)
-         }
-       }}
-    ]
-  end
-
+  defp user_block({:image, _media_type, _data} = image), do: [image_block(image)]
   defp user_block(_other), do: []
+
+  defp image_block({:image, media_type, data}) do
+    {:other,
+     %{
+       "type" => "image",
+       "source" => %{
+         "type" => "base64",
+         "media_type" => media_type,
+         "data" => Base.encode64(data)
+       }
+     }}
+  end
 
   defp non_empty([]), do: [{:text, ""}]
   defp non_empty(blocks), do: blocks
@@ -238,46 +237,65 @@ defmodule MingaClaudeBridge.Route.Mapping do
   defp transcript([]), do: []
 
   defp transcript(messages) do
-    body = Enum.map_join(messages, "\n", &transcript_message/1)
+    {body, _next} = Enum.map_reduce(messages, 1, &transcript_message/2)
 
-    [
-      {:text,
-       "The conversation so far, carried over from an earlier session. Thinking and images are omitted.\n" <>
-         "<transcript>\n" <> body <> "\n</transcript>"}
+    parts = [
+      "The conversation so far, carried over from an earlier session. Recorded tool results have already been returned. Each image follows the label that matches its image_ref in the transcript.\n<transcript>\n",
+      body,
+      "</transcript>"
     ]
+
+    {blocks, text} =
+      parts
+      |> List.flatten()
+      |> Enum.reduce({[], []}, fn
+        {:json_line, record}, {blocks, text} ->
+          {blocks, [text, JSON.encode_to_iodata!(record), "\n"]}
+
+        {:image, _media_type, _data} = image, {blocks, text} ->
+          {[image_block(image), {:text, IO.iodata_to_binary(text)} | blocks], []}
+
+        text, {blocks, acc} ->
+          {blocks, [acc, text]}
+      end)
+
+    Enum.reverse([{:text, IO.iodata_to_binary(text)} | blocks])
   end
 
-  defp transcript_message(%Message{role: :tool, content: parts}) do
-    Enum.map_join(parts, "\n", fn
-      {:tool_result, id, content, is_error} ->
-        ~s(<tool_result id="#{id}" error="#{is_error == true}">\n#{transcript_text(content)}\n</tool_result>)
+  defp transcript_message(%Message{role: role, content: parts}, next) do
+    {content, images, next} = transcript_parts(parts, [], next)
 
-      _other ->
-        ""
-    end)
+    labeled_images =
+      for {ref, image} <- Enum.reverse(images) do
+        [{:json_line, %{image_ref: ref}}, image, "\n"]
+      end
+
+    {[{:json_line, %{role: role, content: content}} | labeled_images], next}
   end
 
-  defp transcript_message(%Message{role: role, content: parts}) do
-    "<#{role}>\n" <> transcript_text(parts) <> "\n</#{role}>"
+  defp transcript_parts(parts, images, next) do
+    {content, images, next} = Enum.reduce(parts, {[], images, next}, &transcript_part/2)
+    {Enum.reverse(content), images, next}
   end
 
-  defp transcript_text(parts) do
-    parts
-    |> Enum.flat_map(fn
-      {:text, text} ->
-        [text]
+  defp transcript_part({:text, text}, {content, images, next}),
+    do: {[%{type: :text, text: text} | content], images, next}
 
-      {:image, media_type, _data} ->
-        ["[image #{media_type} omitted]"]
+  defp transcript_part({:image, media_type, _data} = image, {content, images, next}),
+    do:
+      {[%{type: :image, image_ref: next, media_type: media_type} | content],
+       [{next, image} | images], next + 1}
 
-      {:tool_call, %ToolCall{} = call} ->
-        [
-          ~s(<tool_call id="#{call.id}" name="#{call.name}">#{JSON.encode!(call.arguments)}</tool_call>)
-        ]
-
-      _thinking ->
-        []
-    end)
-    |> Enum.join("\n")
+  defp transcript_part({:tool_call, %ToolCall{} = call}, {content, images, next}) do
+    part = %{type: :tool_call, id: call.id, name: call.name, arguments: call.arguments}
+    {[part | content], images, next}
   end
+
+  defp transcript_part({:tool_result, id, parts, is_error}, {content, images, next}) do
+    {result, images, next} = transcript_parts(parts, images, next)
+    part = %{type: :tool_result, id: id, error: is_error == true, content: result}
+    {[part | content], images, next}
+  end
+
+  defp transcript_part(_thinking_or_other, acc), do: acc
 end

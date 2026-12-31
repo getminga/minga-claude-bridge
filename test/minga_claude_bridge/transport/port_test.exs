@@ -100,6 +100,24 @@ defmodule MingaClaudeBridge.Transport.PortTest do
       refute_received {^ref, {:text, _duplicate}}
     end
 
+    test "a stalled response stops the OS process before reporting the timeout", ctx do
+      env = %{
+        "FAKE_CLAUDE_STALL" => "1",
+        "FAKE_CLAUDE_IGNORE_TERM" => "1",
+        "FAKE_CLAUDE_DUMP" => ctx.dump
+      }
+
+      session = start_session(ctx, env, response_timeout: 150)
+      assert await_idle(session) == :idle
+      os_pid = dumped_pid(ctx.dump)
+
+      assert {:ok, ref} = Session.request(session, Request.prompt("hi", @tools), self())
+      assert_receive {^ref, {:text, "Hello from fake claude"}}, 1_000
+      assert_receive {^ref, {:finish, {:error, :timeout}}}, 2_000
+      refute OsProcess.alive?(os_pid)
+      refute File.exists?(File.read!(ctx.dump <> ".cwd") |> String.trim())
+    end
+
     test "a frame larger than 64 KiB arrives whole", ctx do
       session = start_session(ctx, %{"FAKE_CLAUDE_BIG" => "100000"})
       assert await_idle(session) == :idle

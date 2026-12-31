@@ -101,11 +101,54 @@ defmodule MingaClaudeBridge.Route.MappingTest do
         %Message{role: :user, content: [{:text, "second"}]}
       ]
 
-      assert [{:text, transcript}, {:text, "second"}] = Mapping.fresh_prompt(messages)
-      assert transcript =~ "<user>\nfirst\n[image image/png omitted]\n</user>"
-      assert transcript =~ ~s(<tool_call id="t1" name="read_file">{"path":"t1"}</tool_call>)
-      assert transcript =~ ~s(<tool_result id="t1" error="false">\nfile body\n</tool_result>)
-      refute transcript =~ "secret"
+      assert [
+               {:text, before_image},
+               {:other,
+                %{
+                  "type" => "image",
+                  "source" => %{"data" => "eA==", "media_type" => "image/png"}
+                }},
+               {:text, transcript},
+               {:text, "second"}
+             ] = Mapping.fresh_prompt(messages)
+
+      [user_record, image_label] =
+        for "{" <> _ = line <- String.split(before_image, "\n"), do: JSON.decode!(line)
+
+      assert %{
+               "role" => "user",
+               "content" => [%{"text" => "first"}, %{"type" => "image", "image_ref" => 1}]
+             } = user_record
+
+      assert image_label == %{"image_ref" => 1}
+
+      [assistant_record, tool_record] =
+        for "{" <> _ = line <- String.split(transcript, "\n"), do: JSON.decode!(line)
+
+      assert %{
+               "role" => "assistant",
+               "content" => [
+                 %{"text" => "reply"},
+                 %{
+                   "type" => "tool_call",
+                   "id" => "t1",
+                   "name" => "read_file",
+                   "arguments" => %{"path" => "t1"}
+                 }
+               ]
+             } = assistant_record
+
+      assert %{
+               "role" => "tool",
+               "content" => [
+                 %{
+                   "type" => "tool_result",
+                   "id" => "t1",
+                   "error" => false,
+                   "content" => [%{"text" => "file body"}]
+                 }
+               ]
+             } = tool_record
     end
 
     test "a single user message is sent as is" do

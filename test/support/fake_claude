@@ -12,6 +12,7 @@
 #   FAKE_CLAUDE_TOOLS=json-array   tools reported in system/init (default ["mcp__minga__read_file"])
 #   FAKE_CLAUDE_EXIT_ON_PROMPT=N   exit with status N when a user message arrives
 #   FAKE_CLAUDE_BIG=N              stream one text delta of N bytes
+#   FAKE_CLAUDE_STALL=1            stop producing frames after the first text delta
 #   FAKE_CLAUDE_IGNORE_TERM=1      ignore SIGTERM and keep running after stdin closes
 #   FAKE_CLAUDE_VERSION=v          claude_code_version in the initialize answer (default 2.1.330)
 #   FAKE_CLAUDE_CONTROL=ignore     never answer set_model, get_context_usage, or get_usage (they answer with the 2.1.330 shapes otherwise)
@@ -87,6 +88,9 @@ turn() {
   stream '{"type":"message_start","message":{"id":"msg_fake","model":"haiku","usage":{"input_tokens":12,"output_tokens":0}}}'
   stream '{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}'
   stream '{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"'"$text"'"}}'
+  if [ "$FAKE_CLAUDE_STALL" = "1" ]; then
+    return
+  fi
   stream '{"type":"content_block_stop","index":0}'
   stream '{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}'
   stream '{"type":"message_stop"}'

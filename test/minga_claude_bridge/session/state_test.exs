@@ -165,15 +165,6 @@ defmodule MingaClaudeBridge.Session.StateTest do
        interrupting: :ignored,
        dead: {:error, :invalid_phase}
      }},
-    {"end fallback message", &State.end_fallback_message/1,
-     %{
-       starting: {:error, :invalid_phase},
-       idle: {:error, :invalid_phase},
-       streaming: :unchanged,
-       awaiting_tool_results: {:error, :invalid_phase},
-       interrupting: {:error, :invalid_phase},
-       dead: {:error, :invalid_phase}
-     }},
     {"tools/call", &__MODULE__.input_tools_call/1,
      %{
        starting: :reply,
@@ -224,6 +215,15 @@ defmodule MingaClaudeBridge.Session.StateTest do
        starting: :dead,
        idle: {:error, :invalid_phase},
        streaming: {:error, :invalid_phase},
+       awaiting_tool_results: {:error, :invalid_phase},
+       interrupting: {:error, :invalid_phase},
+       dead: {:error, :invalid_phase}
+     }},
+    {"response timeout", &State.response_timeout/1,
+     %{
+       starting: {:error, :invalid_phase},
+       idle: {:error, :invalid_phase},
+       streaming: :dead,
        awaiting_tool_results: {:error, :invalid_phase},
        interrupting: {:error, :invalid_phase},
        dead: {:error, :invalid_phase}
@@ -431,7 +431,7 @@ defmodule MingaClaudeBridge.Session.StateTest do
   end
 
   describe "non-streaming fallback" do
-    test "a fallback message with tool_use suspends when the fallback ends" do
+    test "only a matching MCP dispatch suspends a fallback message with tool_use" do
       frames = [
         %Assistant{id: "fb", content: [{:text, "Let me look"}]},
         %Assistant{
@@ -448,9 +448,11 @@ defmodule MingaClaudeBridge.Session.StateTest do
 
       assert events == [{:text, "Let me look"}]
 
+      assert {:ok, state, :held} = State.control_request(state, tools_call("other", "unrelated"))
+
       assert {:ok, state,
               {:suspend, [%{id: "t1", name: "read_file", arguments: %{"path" => "a"}}], nil}} =
-               State.end_fallback_message(state)
+               State.control_request(state, tools_call("c1", "t1"))
 
       assert State.phase_tag(state) == :awaiting_tool_results
     end

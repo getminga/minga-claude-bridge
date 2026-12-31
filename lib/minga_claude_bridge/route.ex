@@ -12,7 +12,7 @@ defmodule MingaClaudeBridge.Route do
 
     * The request adds only tool results, and the session waits for them: the results answer the held tool calls.
     * The request adds only user messages, and the session is idle: they are sent as the next prompt.
-    * Anything else (a new conversation, an edit, branch, reset, compaction, a changed system prompt, tool set, model, or effort, a dead session, or a mix of tool results and user input): the old session stops and a fresh one starts. Earlier history is imported as one transcript text block in front of the newest input. This import is lossy; see `MingaClaudeBridge.Route.Mapping`. Importing a Claude Code session file for `--resume` is a follow-up.
+    * Anything else (a new conversation, an edit, branch, reset, compaction, a changed system prompt, tool set, model, or effort, a dead session, or a mix of tool results and user input): the old session stops and a fresh one starts. Earlier history is imported as a transcript with the original text and images. Tool calls and results are marked in the transcript rather than recreated as live calls.
 
   After a turn finishes without an error, the session records the request's history plus the reply in the same normalized form Minga sends next time. A turn that ends with Claude Code's `result` also refreshes plan usage with `get_usage` on the now idle session.
 
@@ -21,6 +21,8 @@ defmodule MingaClaudeBridge.Route do
   ## Streams
 
   `stream/1` sends the request to the session with the calling process as the subscriber and returns a lazy stream that drains the session's `{ref, event}` messages in that process. The session monitors the subscriber, so a consumer that exits aborts the turn. `cancel`, which Minga calls when the user stops a turn or the consumer exits early, stops the conversation's Claude Code process; the next request starts a fresh one.
+
+  If Claude Code times out while responding, the route stops that session and ends the stream with `{:finish, {:error, :timeout}}`. Minga decides whether to retry or offer Continue. The next request starts fresh with the history Minga supplies, including any tool results it has already recorded.
   """
 
   @behaviour MingaAgent.InferenceRoute
@@ -117,6 +119,13 @@ defmodule MingaClaudeBridge.Route do
 
   def classify_error(:no_subscription), do: {:auth_failed, @no_subscription_remedy}
 
+  def classify_error({:claude_auth_error, _error}),
+    do:
+      {:auth_failed, "Claude Code could not authenticate. Check your sign-in and account access."}
+
+  def classify_error(:billing_error),
+    do: {:provider_error, "Claude Code reported a billing error. Check your Claude plan."}
+
   def classify_error({:rate_limited, resets_at}),
     do: {:rate_limited, Status.limit_remedy(resets_at)}
 
@@ -156,10 +165,13 @@ defmodule MingaClaudeBridge.Route do
       {:auth_failed,
        "routes.claude_bridge.env in credentials.json has invalid variables: #{Enum.join(keys, ", ")}."}
 
-  def classify_error(reason) when reason in [:startup_timeout, :timeout],
+  def classify_error(:startup_timeout),
     do:
       {:unreachable,
        "Claude Code did not start in time. Run `claude` in a terminal to check that it works."}
+
+  def classify_error(:timeout),
+    do: {:timeout, "Claude Code did not respond in time."}
 
   def classify_error({:initialize_failed, message}),
     do: {:provider_error, "Claude Code refused to start a bridge session: #{message}"}
@@ -178,7 +190,8 @@ defmodule MingaClaudeBridge.Route do
       {:provider_error,
        "Claude Code did not stop when asked, so the bridge stopped it. Send the message again to retry."}
 
-  def classify_error(:aborted), do: {:provider_error, "The Claude Code turn was stopped."}
+  def classify_error(reason) when reason in [:aborted, :session_stopped],
+    do: {:provider_error, "The Claude Code turn was stopped."}
 
   def classify_error({:invalid_tool_results, _detail}),
     do:
@@ -350,7 +363,7 @@ defmodule MingaClaudeBridge.Route do
     do: {:unavailable, :invalid_route_credential, elem(classify_error(reason), 1)}
 
   defp unavailable(reason) when reason in [:timeout, :startup_timeout],
-    do: {:unavailable, :unreachable, elem(classify_error(reason), 1)}
+    do: {:unavailable, :unreachable, elem(classify_error(:startup_timeout), 1)}
 
   defp unavailable(reason),
     do:
@@ -541,6 +554,10 @@ defmodule MingaClaudeBridge.Route do
     monitor = acc.monitor
 
     receive do
+      {^ref, {:finish, {:error, :timeout}} = event} ->
+        stop_session(session)
+        {[event], %{acc | done: true}}
+
       {^ref, {:finish, reason}} ->
         reason = finish_reason(reason, config, key)
 
