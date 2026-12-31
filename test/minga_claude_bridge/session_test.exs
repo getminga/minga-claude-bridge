@@ -295,6 +295,12 @@ defmodule MingaClaudeBridge.SessionTest do
             "id" => "t1",
             "name" => "mcp__minga__read_file",
             "input" => %{"path" => "a"}
+          },
+          %{
+            "type" => "tool_use",
+            "id" => "t2",
+            "name" => "mcp__minga__read_file",
+            "input" => %{"path" => "b"}
           }
         ]),
         tools_call("c1", "t1")
@@ -306,11 +312,16 @@ defmodule MingaClaudeBridge.SessionTest do
       assert_receive {^rref,
                       {:tool_call, %{id: "t1", name: "read_file", arguments: %{"path" => "a"}}}}
 
+      assert_receive {^rref,
+                      {:tool_call, %{id: "t2", name: "read_file", arguments: %{"path" => "b"}}}}
+
       assert_finish_once(rref, :tool_calls)
 
-      # The call that ended the fallback message is held, not lost.
-      {:ok, _rref2} = Session.request(ctx.session, results(["t1"]), self())
+      # Claude Code can dispatch the second call only after the first result.
+      {:ok, _rref2} = Session.request(ctx.session, results(["t1", "t2"]), self())
       assert written(ctx)["response"]["request_id"] == "c1"
+      push(ctx, tools_call("c2", "t2"))
+      assert [%{"text" => "rt2"}] = mcp_response(written(ctx))["result"]["content"]
     end
 
     test "assistant frames of a streamed message are not forwarded twice" do
@@ -544,7 +555,7 @@ defmodule MingaClaudeBridge.SessionTest do
     end
 
     test "while awaiting tools: held calls get -32800 and the transport stops after the bound" do
-      ctx = ready()
+      ctx = ready(interrupt_timeout: 100)
       rref = prompt!(ctx)
 
       push(
@@ -565,8 +576,7 @@ defmodule MingaClaudeBridge.SessionTest do
       refute_received {^rref, {:finish, _reason}}
 
       ref = ctx.ref
-      send(ctx.session, {:timeout, :interrupt_timeout})
-      assert_receive {:scripted_stopped, ^ref, _reason}
+      assert_receive {:scripted_stopped, ^ref, _reason}, 1_000
 
       assert {:error, {:session_dead, :interrupt_timeout}} =
                Session.request(ctx.session, Request.prompt("again", @tools), self())
@@ -675,8 +685,7 @@ defmodule MingaClaudeBridge.SessionTest do
     end
 
     test "startup that never completes times out" do
-      ctx = start_session()
-      send(ctx.session, {:timeout, :startup_timeout})
+      ctx = start_session(startup_timeout: 20)
       ref = ctx.ref
       assert_receive {:scripted_stopped, ^ref, _reason}
       assert Session.phase(ctx.session) == :dead
@@ -856,19 +865,18 @@ defmodule MingaClaudeBridge.SessionTest do
     end
 
     test "the idle timeout stops the transport and the session" do
-      ctx = ready()
+      ctx = ready(idle_timeout: 50)
       monitor = Process.monitor(ctx.session)
-      send(ctx.session, {:timeout, :idle_timeout})
       ref = ctx.ref
       assert_receive {:scripted_stopped, ^ref, :normal}
       assert_receive {:DOWN, ^monitor, :process, _pid, :normal}
     end
 
     test "the idle timeout does not apply while streaming" do
-      ctx = ready()
+      ctx = ready(idle_timeout: 100)
       _rref = prompt!(ctx)
-      send(ctx.session, {:timeout, :idle_timeout})
-      assert Session.phase(ctx.session) == :streaming
+      ref = ctx.ref
+      refute_receive {:scripted_stopped, ^ref, _reason}, 150
     end
 
     test "terminate stops the transport and finishes the running request" do

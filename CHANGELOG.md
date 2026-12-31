@@ -4,6 +4,10 @@ All notable changes to `minga_claude_bridge` are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Minga can recover when Claude Code times out or stops responding. The bridge starts the next attempt in a fresh Claude Code process with the earlier conversation and recorded tool results, without running tools again.
+
 ## [0.2.1] - 2026-12-29
 
 ### Fixed

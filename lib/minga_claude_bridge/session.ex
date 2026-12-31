@@ -20,6 +20,8 @@ defmodule MingaClaudeBridge.Session do
 
   The session monitors the subscriber of the running request. If the subscriber exits before the finish, the session aborts the request.
 
+  A response stalls if the CLI stops making progress for `:response_timeout` after a prompt or tool results. Starting the CLI, waiting for Minga's tools, and interrupting a turn have separate lifecycles. A stalled response stops the transport and finishes with `{:error, :timeout}` unless Claude Code has already reported an authentication or plan failure.
+
   ## Abort
 
   `abort/2` writes `interrupt`, answers every held tool call with JSON-RPC error `-32800`, and sends the subscriber `{:finish, {:error, :aborted}}` at once. Events already sent stay valid. Claude Code then has `:interrupt_timeout` milliseconds to end the turn with a `result` frame, after which the session is idle again. Otherwise the session stops the transport and dies with `:interrupt_timeout`.
@@ -53,6 +55,7 @@ defmodule MingaClaudeBridge.Session do
 
   @default_idle_timeout 15 * 60 * 1000
   @default_interrupt_timeout 1000
+  @default_response_timeout 5 * 60 * 1000
   @default_startup_timeout 30_000
   @initialize_id "minga_init"
 
@@ -74,6 +77,7 @@ defmodule MingaClaudeBridge.Session do
           on_rate_limit: rate_limit_target(),
           idle_timeout: timeout_ms(),
           interrupt_timeout: non_neg_integer(),
+          response_timeout: timeout_ms(),
           timer: {atom(), reference()} | nil,
           next_id: pos_integer(),
           owner_monitor: reference() | nil,
@@ -89,7 +93,8 @@ defmodule MingaClaudeBridge.Session do
     :state,
     :on_rate_limit,
     :idle_timeout,
-    :interrupt_timeout
+    :interrupt_timeout,
+    :response_timeout
   ]
   defstruct [
     :transport,
@@ -101,6 +106,7 @@ defmodule MingaClaudeBridge.Session do
     :on_rate_limit,
     :idle_timeout,
     :interrupt_timeout,
+    :response_timeout,
     :timer,
     :owner_monitor,
     :seen,
@@ -123,6 +129,7 @@ defmodule MingaClaudeBridge.Session do
     * `:on_rate_limit` - a pid or a one-argument function. See the module documentation.
     * `:idle_timeout` - milliseconds in `:idle` before the session stops, or `:infinity`. Defaults to 15 minutes.
     * `:interrupt_timeout` - milliseconds Claude Code has to end a turn after `interrupt`. Defaults to #{@default_interrupt_timeout}.
+    * `:response_timeout` - milliseconds without Claude Code response progress before the CLI stops, or `:infinity`. Defaults to five minutes.
     * `:startup_timeout` - milliseconds to finish startup. Defaults to #{@default_startup_timeout}.
     * `:owner` - a pid. When it exits, the session stops normally, which stops Claude Code. Use it with `start/1` for a session that must not outlive the process that uses it.
     * `:name` - a GenServer name.
@@ -238,7 +245,8 @@ defmodule MingaClaudeBridge.Session do
           seen: History.new(),
           launch: Keyword.take(opts, [:model, :effort, :resume, :persist_session]),
           idle_timeout: Keyword.get(opts, :idle_timeout, @default_idle_timeout),
-          interrupt_timeout: Keyword.get(opts, :interrupt_timeout, @default_interrupt_timeout)
+          interrupt_timeout: Keyword.get(opts, :interrupt_timeout, @default_interrupt_timeout),
+          response_timeout: Keyword.get(opts, :response_timeout, @default_response_timeout)
         }
 
         initialize =
@@ -337,8 +345,12 @@ defmodule MingaClaudeBridge.Session do
   end
 
   @impl GenServer
-  def handle_info({:transport, ref, event}, %__MODULE__{transport_ref: ref} = session),
-    do: {:noreply, transport_event(session, event)}
+  def handle_info(
+        {:transport, ref, event},
+        %__MODULE__{transport_ref: ref, handle: handle} = session
+      )
+      when not is_nil(handle),
+      do: {:noreply, transport_event(session, event)}
 
   def handle_info({:transport, _stale_ref, _event}, session), do: {:noreply, session}
 
@@ -365,7 +377,7 @@ defmodule MingaClaudeBridge.Session do
 
   def handle_info({:DOWN, _monitor, :process, _pid, _reason}, session), do: {:noreply, session}
 
-  def handle_info({:timeout, name}, %__MODULE__{timer: {name, _ref}} = session) do
+  def handle_info({:timeout, ref, name}, %__MODULE__{timer: {name, ref}} = session) do
     session = %{session | timer: nil}
 
     case name do
@@ -377,10 +389,13 @@ defmodule MingaClaudeBridge.Session do
 
       :startup_timeout ->
         {:noreply, apply_dead(session, State.startup_timeout(session.state))}
+
+      :response_timeout ->
+        {:noreply, apply_dead(session, State.response_timeout(session.state))}
     end
   end
 
-  def handle_info({:timeout, _stale}, session), do: {:noreply, session}
+  def handle_info({:timeout, _ref, _name}, session), do: {:noreply, session}
 
   def handle_info({:control_timeout, id}, session) do
     case Map.pop(session.controls, id) do
@@ -413,11 +428,8 @@ defmodule MingaClaudeBridge.Session do
 
   defp transport_event(session, {:line, line}) do
     case Wire.decode(line) do
-      {:ok, %Assistant{} = frame} ->
-        frame(session, frame)
-
       {:ok, frame} ->
-        session |> end_fallback_message() |> frame(frame)
+        frame(session, frame)
 
       {:error, reason} ->
         apply_dead(session, State.transport_down(session.state, {:protocol_error, reason}))
@@ -435,7 +447,7 @@ defmodule MingaClaudeBridge.Session do
     log_frame("system/init")
 
     case State.system_init(session.state, init) do
-      {:ok, state, :checked} -> %{session | state: state}
+      {:ok, state, :checked} -> response_progress(%{session | state: state})
       {:ok, state, {:dead, reason}} -> die(%{session | state: state}, reason)
       {:error, reason} -> ignore(session, "system/init", reason)
     end
@@ -463,6 +475,7 @@ defmodule MingaClaudeBridge.Session do
     case State.control_request(session.state, request) do
       {:ok, state, {:reply, line}} -> write_or_die(%{session | state: state}, [line])
       {:ok, state, :held} -> %{session | state: state}
+      {:ok, state, {:suspend, calls, usage}} -> suspend(%{session | state: state}, calls, usage)
       {:ok, state, {:dead, reason}} -> die(%{session | state: state}, reason)
       {:error, reason} -> ignore(session, "control_request", reason)
     end
@@ -472,6 +485,10 @@ defmodule MingaClaudeBridge.Session do
     log_frame("result")
 
     case State.result(session.state, result) do
+      {:ok, state, {:finish, usage, {:error, :timeout}}} ->
+        emit_usage(session, usage)
+        kill(%{session | state: state}, :timeout)
+
       {:ok, state, {:finish, usage, reason}} ->
         session = %{session | state: state}
         emit_usage(session, usage)
@@ -492,17 +509,26 @@ defmodule MingaClaudeBridge.Session do
     log_frame("assistant")
 
     case State.assistant(session.state, assistant) do
-      {:ok, state, {:emit, events}} -> emit_all(%{session | state: state}, events)
-      {:ok, state, :ignored} -> %{session | state: state}
-      {:ok, state, {:dead, reason}} -> die(%{session | state: state}, reason)
-      {:error, reason} -> ignore(session, "assistant", reason)
+      {:ok, state, {:emit, events}} ->
+        session = %{session | state: state}
+        session = if assistant_progress?(assistant), do: response_progress(session), else: session
+        emit_all(session, events)
+
+      {:ok, state, :ignored} ->
+        %{session | state: state}
+
+      {:ok, state, {:dead, reason}} ->
+        die(%{session | state: state}, reason)
+
+      {:error, reason} ->
+        ignore(session, "assistant", reason)
     end
   end
 
   defp frame(session, %RateLimit{} = rate_limit) do
     log_frame("rate_limit_event")
     forward_rate_limit(session.on_rate_limit, rate_limit)
-    session
+    %{session | state: State.rate_limit(session.state, rate_limit)}
   end
 
   defp frame(session, %{__struct__: module}) do
@@ -513,7 +539,9 @@ defmodule MingaClaudeBridge.Session do
   defp stream_event(session, %StreamEvent{} = event) do
     case State.stream_event(session.state, event) do
       {:ok, state, {:emit, events}} ->
-        emit_all(%{session | state: state}, events)
+        session = %{session | state: state}
+        session = if stream_progress?(event.event), do: response_progress(session), else: session
+        emit_all(session, events)
 
       {:ok, state, {:suspend, calls, usage}} ->
         suspend(%{session | state: state}, calls, usage)
@@ -529,19 +557,33 @@ defmodule MingaClaudeBridge.Session do
     end
   end
 
-  defp end_fallback_message(session) do
-    case State.end_fallback_message(session.state) do
-      {:ok, state, {:suspend, calls, usage}} -> suspend(%{session | state: state}, calls, usage)
-      {:ok, _state, :unchanged} -> session
-      {:error, {:invalid_phase, _tag}} -> session
-    end
-  end
+  defp stream_progress?(:message_stop), do: true
+
+  defp stream_progress?(event) when is_tuple(event),
+    do:
+      elem(event, 0) in [
+        :message_start,
+        :content_block_start,
+        :content_block_delta,
+        :content_block_stop,
+        :message_delta
+      ]
+
+  defp stream_progress?(_event), do: false
+
+  defp assistant_progress?(%Assistant{id: id, model: model, error: nil, content: [_ | _]}),
+    do: is_binary(id) and model != "<synthetic>"
+
+  defp assistant_progress?(%Assistant{}), do: false
+
+  defp response_progress(session),
+    do: start_timer(session, :response_timeout, session.response_timeout)
 
   defp suspend(session, calls, usage) do
     Logger.debug("claude_bridge: suspending for tool calls")
     Enum.each(calls, &emit(session, {:tool_call, &1}))
     emit_usage(session, usage)
-    finish_active(session, :tool_calls)
+    session |> cancel_timer() |> finish_active(:tool_calls)
   end
 
   defp emit_all(session, events) do
@@ -569,9 +611,16 @@ defmodule MingaClaudeBridge.Session do
   defp perform_request(session, :queued), do: session
 
   defp perform_request(session, {:prompt, %Request{kind: {:prompt, content}}}),
-    do: write_or_die(session, [Wire.user_message(content)])
+    do: start_response(session, [Wire.user_message(content)])
 
-  defp perform_request(session, {:tool_results, lines}), do: write_or_die(session, lines)
+  defp perform_request(session, {:tool_results, lines}), do: start_response(session, lines)
+
+  defp start_response(session, lines) do
+    case write(session, lines) do
+      :ok -> response_progress(session)
+      {:error, reason} -> kill(session, {:transport_error, reason})
+    end
+  end
 
   defp activate(session, ref, subscriber) do
     %{
@@ -678,9 +727,9 @@ defmodule MingaClaudeBridge.Session do
 
     session = %{session | ready_waiters: [], controls: %{}}
     Logger.warning("claude_bridge: session dead (#{dead_tag(reason)})")
-    session = session |> cancel_timer() |> finish_active({:error, reason})
+    session = cancel_timer(session)
     stop_transport(session, :shutdown)
-    %{session | handle: nil}
+    finish_active(%{session | handle: nil}, {:error, reason})
   end
 
   defp dead_tag(reason) when is_atom(reason), do: Atom.to_string(reason)
@@ -724,21 +773,13 @@ defmodule MingaClaudeBridge.Session do
 
   defp start_timer(session, name, ms) do
     session = cancel_timer(session)
-    %{session | timer: {name, Process.send_after(self(), {:timeout, name}, ms)}}
+    %{session | timer: {name, :erlang.start_timer(ms, self(), name)}}
   end
 
   defp cancel_timer(%__MODULE__{timer: nil} = session), do: session
 
-  defp cancel_timer(%__MODULE__{timer: {name, ref}} = session) do
-    # A timer that already fired left its message in the mailbox; drop that stale message.
-    if Process.cancel_timer(ref) == false do
-      receive do
-        {:timeout, ^name} -> :ok
-      after
-        0 -> :ok
-      end
-    end
-
+  defp cancel_timer(%__MODULE__{timer: {_name, ref}} = session) do
+    Process.cancel_timer(ref)
     %{session | timer: nil}
   end
 

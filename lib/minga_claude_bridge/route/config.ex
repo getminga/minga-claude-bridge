@@ -6,7 +6,7 @@ defmodule MingaClaudeBridge.Route.Config do
 
     * `:transport` - `{module, opts}` for every session. Defaults to the real `claude` Port.
     * `:registry`, `:supervisor`, `:status`, `:tasks` - the conversation registry, the session supervisor, the status server, and the task supervisor started by `MingaClaudeBridge.Supervisor`.
-    * `:session_opts` - extra `MingaClaudeBridge.Session` options, for example `:idle_timeout`.
+    * `:session_opts` - extra `MingaClaudeBridge.Session` options, for example `:idle_timeout` or `:response_timeout`.
     * `:probe_timeout` - milliseconds a probe waits for Claude Code's `initialize` answer.
     * `:auth_status` - optional `(config, credential_env -> AuthStatus.result() | :skip)` override for tests. Defaults to `nil`, which runs `claude auth status --json` when `:transport` is `MingaClaudeBridge.Transport.Port` and skips otherwise.
     * `:auth_status_timeout` - milliseconds `claude auth status --json` may run before timing out.

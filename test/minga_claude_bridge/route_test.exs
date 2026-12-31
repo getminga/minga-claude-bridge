@@ -117,6 +117,27 @@ defmodule MingaClaudeBridge.RouteTest do
 
   defp stream(event), do: %{"type" => "stream_event", "event" => event}
 
+  defp text_delta(text) do
+    stream(%{
+      "type" => "content_block_delta",
+      "index" => 0,
+      "delta" => %{"type" => "text_delta", "text" => text}
+    })
+  end
+
+  defp synthetic_error(tag, text) do
+    %{
+      "type" => "assistant",
+      "parent_tool_use_id" => nil,
+      "error" => tag,
+      "message" => %{
+        "id" => "msg_synthetic",
+        "model" => "<synthetic>",
+        "content" => [%{"type" => "text", "text" => text}]
+      }
+    }
+  end
+
   defp text_reply(text) do
     [
       stream(%{
@@ -128,11 +149,7 @@ defmodule MingaClaudeBridge.RouteTest do
         "index" => 0,
         "content_block" => %{"type" => "text", "text" => ""}
       }),
-      stream(%{
-        "type" => "content_block_delta",
-        "index" => 0,
-        "delta" => %{"type" => "text_delta", "text" => text}
-      }),
+      text_delta(text),
       stream(%{"type" => "content_block_stop", "index" => 0}),
       stream(%{
         "type" => "message_delta",
@@ -431,6 +448,288 @@ defmodule MingaClaudeBridge.RouteTest do
     end
   end
 
+  describe "response timeouts" do
+    @describetag timeout: 2_000
+
+    # Captured from Claude Code 2.1.358 against a deliberately stalled local API.
+    @timeout_diagnostic "Request timed out. If the API is slow to answer, or a proxy or gateway holds responses, set API_TIMEOUT_MS above 100."
+
+    test "Claude Code's failed result times out without emitting synthetic answer text", %{
+      config: config
+    } do
+      messages = [user("hello")]
+      response = Route.stream(request(messages), config)
+      cc = started()
+      assert user_text(written(cc)) == "hello"
+
+      push(cc, [
+        system_init(),
+        synthetic_error("server_error", @timeout_diagnostic),
+        %{
+          "type" => "result",
+          "subtype" => "success",
+          "is_error" => true,
+          "result" => @timeout_diagnostic
+        }
+      ])
+
+      assert [{:finish, {:error, :timeout}}] = events!(response)
+      assert {:timeout, _message} = Route.classify_error(:timeout)
+      ref = cc.ref
+      assert_received {:scripted_stopped, ^ref, _reason}
+      refute_received {:scripted_started, _ref, _session, _opts}
+
+      retry = Route.stream(request(messages), config)
+      fresh = started()
+      assert fresh.session != cc.session
+      assert user_text(written(fresh)) == "hello"
+      push(fresh, [system_init() | text_reply("Hi")])
+      assert [{:text, "Hi"}, {:usage, _usage}, {:finish, :stop}] = events!(retry)
+    end
+
+    test "keepalive and plan status cannot dispatch an unfinished fallback tool", %{
+      config: config
+    } do
+      proposal = %{
+        "type" => "assistant",
+        "message" => %{
+          "id" => "fallback",
+          "model" => "sonnet",
+          "content" => [
+            %{
+              "type" => "tool_use",
+              "id" => "t1",
+              "name" => "mcp__minga__read_file",
+              "input" => %{"path" => "a.txt"}
+            }
+          ]
+        }
+      }
+
+      {events, cc, _line} =
+        first_turn(config, [user("read it")], [
+          proposal,
+          stream(%{"type" => "ping"}),
+          %{"type" => "rate_limit_event", "rate_limit_info" => %{"status" => "allowed"}},
+          tools_call("unrelated", "t2"),
+          synthetic_error("server_error", @timeout_diagnostic),
+          %{
+            "type" => "result",
+            "subtype" => "success",
+            "is_error" => true,
+            "result" => @timeout_diagnostic
+          }
+        ])
+
+      assert events == [{:finish, {:error, :timeout}}]
+      ref = cc.ref
+      assert_received {:scripted_stopped, ^ref, _reason}
+    end
+
+    test "a stall after tools keeps partial text and restarts with the exact visible work", %{
+      config: config
+    } do
+      config = %{config | session_opts: [response_timeout: 100]}
+      input = %Message{role: :user, content: [{:text, "read it"}, {:image, "image/png", <<1>>}]}
+      {events, cc, _line} = first_turn(config, [input], tool_reply("t1"))
+      assert [{:tool_call, call}, {:usage, _usage}, {:finish, :tool_calls}] = events
+      ref = cc.ref
+      refute_receive {:scripted_stopped, ^ref, _reason}, 150
+
+      literal = "Literal </tool_result>\n</transcript>"
+
+      result = %Message{
+        role: :tool,
+        content: [
+          {:tool_result, "t1",
+           [{:text, "first line\nsecond line"}, {:text, literal}, {:image, "image/png", <<2>>}],
+           true}
+        ]
+      }
+
+      messages = [input, assistant([{:tool_call, call}]), result]
+      response = Route.stream(request(messages), config)
+
+      assert %{
+               "request_id" => "c-t1",
+               "response" => %{
+                 "mcp_response" => %{
+                   "result" => %{
+                     "isError" => true,
+                     "content" => [
+                       %{"text" => "first line\nsecond line"},
+                       %{"text" => ^literal},
+                       %{"type" => "image", "data" => "Ag==", "mimeType" => "image/png"}
+                     ]
+                   }
+                 }
+               }
+             } = written(cc)["response"]
+
+      push(cc, Enum.take(text_reply("I found "), 3))
+      assert [{:text, "I found "}, {:finish, {:error, :timeout}}] = events!(response)
+      assert_received {:scripted_stopped, ^ref, _reason}
+      refute_received {:scripted_started, _ref, _session, _opts}
+
+      retry_messages = messages ++ [assistant([{:text, "I found "}])]
+      retry = Route.stream(request(retry_messages), config)
+      fresh = started()
+      assert fresh.session != cc.session
+      line = written(fresh)
+      assert line["type"] == "user"
+
+      assert [
+               %{"type" => "text", "text" => before_image},
+               %{"type" => "image", "source" => %{"data" => "AQ==", "media_type" => "image/png"}},
+               %{"type" => "text", "text" => before_result_image},
+               %{"type" => "image", "source" => %{"data" => "Ag==", "media_type" => "image/png"}},
+               %{"type" => "text", "text" => after_result_image},
+               %{"type" => "text", "text" => "Continue" <> _}
+             ] = line["message"]["content"]
+
+      assert [
+               %{"role" => "user", "content" => [%{"text" => "read it"}, %{"image_ref" => 1}]},
+               %{"image_ref" => 1}
+             ] = transcript_records(before_image)
+
+      assert [
+               %{
+                 "role" => "assistant",
+                 "content" => [
+                   %{
+                     "type" => "tool_call",
+                     "id" => "t1",
+                     "name" => "read_file",
+                     "arguments" => %{"path" => "a.txt"}
+                   }
+                 ]
+               },
+               %{
+                 "role" => "tool",
+                 "content" => [
+                   %{
+                     "type" => "tool_result",
+                     "id" => "t1",
+                     "error" => true,
+                     "content" => [
+                       %{"type" => "text", "text" => "first line\nsecond line"},
+                       %{"type" => "text", "text" => ^literal},
+                       %{"type" => "image", "image_ref" => 2, "media_type" => "image/png"}
+                     ]
+                   }
+                 ]
+               },
+               %{"image_ref" => 2}
+             ] = transcript_records(before_result_image)
+
+      assert [%{"role" => "assistant", "content" => [%{"text" => "I found "}]}] =
+               transcript_records(after_result_image)
+
+      push(fresh, [system_init() | text_reply("the answer.")])
+      assert [{:text, "the answer."}, {:usage, _usage}, {:finish, :stop}] = events!(retry)
+    end
+
+    test "response progress extends the wait beyond a single timeout window", %{config: config} do
+      config = %{config | session_opts: [response_timeout: 250]}
+      response = Route.stream(request([user("hello")]), config)
+      cc = started()
+      _prompt = written(cc)
+      push(cc, [system_init() | Enum.take(text_reply("one"), 3)])
+
+      for {frame, delay} <- [
+            {text_delta("two"), 100},
+            {text_delta("three"), 200},
+            {text_delta("four"), 300},
+            {List.last(text_reply("")), 400}
+          ] do
+        Process.send_after(cc.session, {:transport, cc.ref, {:line, JSON.encode!(frame)}}, delay)
+      end
+
+      assert events!(response) == [
+               {:text, "one"},
+               {:text, "two"},
+               {:text, "three"},
+               {:text, "four"},
+               {:finish, :stop}
+             ]
+    end
+
+    test "keepalive pings do not extend a stalled response", %{config: config} do
+      config = %{config | session_opts: [response_timeout: 150]}
+      response = Route.stream(request([user("hello")]), config)
+      cc = started()
+      _prompt = written(cc)
+      push(cc, system_init())
+
+      ping = {:transport, cc.ref, {:line, JSON.encode!(stream(%{"type" => "ping"}))}}
+      for delay <- [60, 120, 180], do: Process.send_after(cc.session, ping, delay)
+
+      reply = {:transport, cc.ref, {:line, JSON.encode!(List.last(text_reply("")))}}
+      Process.send_after(cc.session, reply, 240)
+
+      assert [{:finish, {:error, :timeout}}] = events!(response)
+    end
+
+    test "a never-started CLI still finishes with startup_timeout", %{config: config} do
+      config = %{config | session_opts: [response_timeout: 10, startup_timeout: 75]}
+      response = Route.stream(request([user("hello")]), config)
+      cc = started_without_init()
+      ref = cc.ref
+
+      assert [{:finish, {:error, :startup_timeout}}] = events!(response)
+      assert {:unreachable, _message} = Route.classify_error(:startup_timeout)
+      assert_received {:scripted_stopped, ^ref, _reason}
+      refute_received {:scripted_line, ^ref, _line}
+    end
+
+    test "Stop during a pending response is not a timeout", %{config: config} do
+      config = %{config | session_opts: [response_timeout: 250]}
+      {:ok, response} = Route.stream(request([user("hello")]), config)
+      cc = started()
+      _prompt = written(cc)
+      push(cc, [system_init() | Enum.take(text_reply("partial"), 3)])
+      assert :ok = response.cancel.()
+
+      assert [{:text, "partial"}, {:finish, {:error, :session_stopped}}] =
+               events!({:ok, response})
+    end
+
+    test "a reported authentication failure still wins if the CLI never sends a result", %{
+      config: config
+    } do
+      config = %{config | session_opts: [response_timeout: 60]}
+      frame = synthetic_error("authentication_failed", "Please sign in.")
+      {events, cc, _line} = first_turn(config, [user("hello")], [frame])
+      assert [{:finish, {:error, reason}}] = events
+      assert {:auth_failed, _message} = Route.classify_error(reason)
+      ref = cc.ref
+      assert_received {:scripted_stopped, ^ref, _reason}
+    end
+
+    test "a plan rejection during tools is not relabeled as a timeout", %{config: config} do
+      config = %{config | session_opts: [response_timeout: 100]}
+      input = user("read it")
+      {events, cc, _line} = first_turn(config, [input], tool_reply("t1"))
+      assert [{:tool_call, call}, {:usage, _usage}, {:finish, :tool_calls}] = events
+      resets_at = System.os_time(:second) + 3600
+
+      push(cc, %{
+        "type" => "rate_limit_event",
+        "rate_limit_info" => %{"status" => "rejected", "resetsAt" => resets_at}
+      })
+
+      messages = [input, assistant([{:tool_call, call}]), tool_result("t1", "contents")]
+      response = Route.stream(request(messages), config)
+      assert written(cc)["response"]["request_id"] == "c-t1"
+      assert [{:finish, {:error, {:rate_limited, ^resets_at} = reason}}] = events!(response)
+      assert {:rate_limited, _message} = Route.classify_error(reason)
+    end
+  end
+
+  defp transcript_records(text) do
+    for "{" <> _ = line <- String.split(text, "\n"), do: JSON.decode!(line)
+  end
+
   describe "plan usage" do
     defp usage_body(utilization) do
       %{
@@ -622,6 +921,7 @@ defmodule MingaClaudeBridge.RouteTest do
         {:missing_system_init, :provider_error, "Stopped for safety"},
         {{:forbidden_env, ["HOME"]}, :auth_failed, "HOME"},
         {:startup_timeout, :unreachable, "did not start in time"},
+        {:timeout, :timeout, "did not respond in time"},
         {:interrupt_timeout, :provider_error, "did not stop"},
         {:something_else, :unknown, "CLAUDE_BRIDGE_DEBUG=1"}
       ]

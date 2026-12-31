@@ -37,7 +37,7 @@ defmodule MingaClaudeBridge.Session.State do
 
   ## Non-streaming fallback
 
-  When a stream stalls, Claude Code can ask again without streaming and deliver the reply only as `assistant` frames under a new message id. `assistant/2` forwards those frames through `MingaClaudeBridge.Session.Turn`. Such a message has no `message_stop`, so the session calls `end_fallback_message/1` before it handles any frame other than `assistant`; when the fallback message holds `tool_use` blocks, that call suspends the request exactly as `message_stop` does.
+  When a stream stalls, Claude Code can ask again without streaming and deliver the reply only as `assistant` frames under a new message id. `assistant/2` forwards that text and thinking through `MingaClaudeBridge.Session.Turn`. A fallback message has no `message_stop`. Its proposed tool calls do not reach Minga until a validated `tools/call` matches one of them. The first matching dispatch confirms the batch because Claude Code can dispatch the remaining calls only after getting the first result.
   """
 
   alias MingaClaudeBridge.{MCP, ToolCalls}
@@ -49,6 +49,7 @@ defmodule MingaClaudeBridge.Session.State do
     Assistant,
     ControlRequest,
     ControlResponse,
+    RateLimit,
     Result,
     StreamEvent,
     SystemInit
@@ -57,6 +58,13 @@ defmodule MingaClaudeBridge.Session.State do
   @tool_prefix "mcp__minga__"
   @request_cancelled -32_800
   @invalid_params -32_602
+  @auth_errors [
+    :authentication_failed,
+    :oauth_org_not_allowed,
+    :account_on_hold,
+    :verification_required,
+    :cloud_credential_error
+  ]
 
   @type phase ::
           {:starting, Request.t() | nil}
@@ -89,11 +97,12 @@ defmodule MingaClaudeBridge.Session.State do
           initialize_id: String.t(),
           min_version: Version.t() | nil,
           calls: ToolCalls.t(),
-          results: %{String.t() => ToolCalls.result()}
+          results: %{String.t() => ToolCalls.result()},
+          plan_rejection: {:rate_limited, number() | nil} | nil
         }
 
   @enforce_keys [:phase, :query, :info, :tools, :initialize_id, :min_version, :calls, :results]
-  defstruct [:phase, :query, :info, :tools, :initialize_id, :min_version, :calls, :results]
+  defstruct [:plan_rejection | @enforce_keys]
 
   @type invalid_phase :: {:invalid_phase, phase_tag()}
 
@@ -282,27 +291,24 @@ defmodule MingaClaudeBridge.Session.State do
 
   def assistant(%__MODULE__{phase: phase}, %Assistant{}), do: invalid(phase)
 
-  @doc """
-  Ends a non-streaming fallback message, which has no `message_stop`. The session calls it before every frame other than `assistant`. While streaming, a fallback message with `tool_use` blocks suspends the request (`{:suspend, tool_calls, usage}`); otherwise the outcome is `:unchanged`.
-  """
-  @spec end_fallback_message(t()) ::
-          {:ok, t(), suspend() | :unchanged} | {:error, invalid_phase()}
-  def end_fallback_message(%__MODULE__{phase: {:streaming, turn}} = state) do
-    case Turn.end_fallback(turn) do
-      {:tool_calls, calls, turn} -> suspend(state, calls, turn)
-      {:no_tool_calls, _turn} -> {:ok, state, :unchanged}
-    end
+  @doc "Records or clears a plan rejection during a query, including while Minga runs tools."
+  @spec rate_limit(t(), RateLimit.t()) :: t()
+  def rate_limit(%__MODULE__{phase: {phase, _turn_or_calls}} = state, %RateLimit{} = limit)
+      when phase in [:streaming, :awaiting_tool_results] do
+    rejection = if limit.status == :rejected, do: {:rate_limited, limit.resets_at}
+    %{state | plan_rejection: rejection}
   end
 
-  def end_fallback_message(%__MODULE__{phase: phase}), do: invalid(phase)
+  def rate_limit(%__MODULE__{} = state, %RateLimit{}), do: state
 
   @doc """
-  Applies a `control_request` from Claude Code. Returns `{:reply, line}` with the answer to write, or `:held` when a `tools/call` waits for its result. A `tools/call` while streaming a query that has not passed its `system`/`init` check kills the session with `:missing_system_init`.
+  Applies a `control_request` from Claude Code. Returns `{:reply, line}` with the answer to write, `:held` when a `tools/call` waits for its result, or `{:suspend, calls, usage}` when a matching `tools/call` confirms a non-streaming fallback message's calls. A `tools/call` while streaming a query that has not passed its `system`/`init` check kills the session with `:missing_system_init`.
 
   Only `mcp_message` requests for the `minga` server are served. Every other request (`can_use_tool`, another MCP server, an unknown subtype) is answered with a control error: the bridge never grants Claude Code permissions.
   """
   @spec control_request(t(), ControlRequest.t()) ::
-          {:ok, t(), {:reply, Wire.line()} | :held | {:dead, term()}} | {:error, invalid_phase()}
+          {:ok, t(), {:reply, Wire.line()} | :held | suspend() | {:dead, term()}}
+          | {:error, invalid_phase()}
   def control_request(%__MODULE__{phase: {:dead, _reason} = phase}, %ControlRequest{}),
     do: invalid(phase)
 
@@ -332,7 +338,7 @@ defmodule MingaClaudeBridge.Session.State do
   def result(%__MODULE__{phase: {:streaming, turn}} = state, %Result{} = result) do
     turn = without_fallback(Turn.end_fallback(turn))
     usage = Turn.usage(turn) || Turn.event_usage(result.usage)
-    {:ok, become_idle(state), {:finish, usage, finish_reason(turn, result)}}
+    {:ok, become_idle(state), {:finish, usage, finish_reason(turn, result, state.plan_rejection)}}
   end
 
   def result(%__MODULE__{phase: {:interrupting, _reason}} = state, %Result{}),
@@ -374,6 +380,18 @@ defmodule MingaClaudeBridge.Session.State do
     do: die(state, :startup_timeout)
 
   def startup_timeout(%__MODULE__{phase: phase}), do: invalid(phase)
+
+  @doc "Stops a stalled response without reclassifying a known authentication or plan rejection."
+  @spec response_timeout(t()) :: {:ok, t(), {:dead, term()}} | {:error, invalid_phase()}
+  def response_timeout(%__MODULE__{phase: {:streaming, turn}} = state) do
+    reason =
+      turn_rejection(turn, state.plan_rejection) ||
+        if(Turn.last_error(turn) == :billing_error, do: :billing_error, else: :timeout)
+
+    die(state, reason)
+  end
+
+  def response_timeout(%__MODULE__{phase: phase}), do: invalid(phase)
 
   @doc """
   Accepts a client-initiated control request, such as `get_usage` or `get_context_usage`, while no request is running. Returns `{:error, {:invalid_phase, tag}}` in every other phase, so a control request never interleaves with a turn.
@@ -463,7 +481,14 @@ defmodule MingaClaudeBridge.Session.State do
   # Requests
 
   defp start_prompt(state, %Request{} = request) do
-    state = %{state | phase: {:streaming, Turn.new()}, query: :unchecked, tools: request.tools}
+    state = %{
+      state
+      | phase: {:streaming, Turn.new()},
+        query: :unchecked,
+        tools: request.tools,
+        plan_rejection: nil
+    }
+
     {:ok, state, {:prompt, request}}
   end
 
@@ -520,8 +545,18 @@ defmodule MingaClaudeBridge.Session.State do
   defp tool_call(%__MODULE__{phase: {:streaming, _turn}, query: :unchecked} = state, _id, _call),
     do: die(state, :missing_system_init)
 
-  defp tool_call(%__MODULE__{phase: {:streaming, _turn}} = state, request_id, call),
-    do: accept_call(state, request_id, call)
+  defp tool_call(%__MODULE__{phase: {:streaming, turn}} = state, request_id, call) do
+    case accept_call(state, request_id, call) do
+      {:ok, state, :held} = held ->
+        case Turn.dispatch_fallback(turn, call) do
+          {:tool_calls, calls, turn} -> suspend(state, calls, turn)
+          :unmatched -> held
+        end
+
+      outcome ->
+        outcome
+    end
+  end
 
   defp tool_call(
          %__MODULE__{phase: {:awaiting_tool_results, _awaited}} = state,
@@ -567,21 +602,45 @@ defmodule MingaClaudeBridge.Session.State do
 
   # Turn end
 
-  defp finish_reason(turn, %Result{is_error: true} = result),
-    do: {:error, claude_error(result, Turn.last_error(turn))}
+  defp finish_reason(turn, %Result{} = result, plan_rejection)
+       when result.is_error or result.subtype != :success,
+       do: {:error, claude_error(result, turn, plan_rejection)}
 
-  defp finish_reason(turn, %Result{subtype: subtype} = result) when subtype != :success,
-    do: {:error, claude_error(result, Turn.last_error(turn))}
-
-  defp finish_reason(turn, %Result{stop_reason: stop_reason}),
+  defp finish_reason(turn, %Result{stop_reason: stop_reason}, _plan_rejection),
     do: stop_finish(Turn.stop_reason(turn) || stop_reason)
 
-  defp claude_error(%Result{subtype: subtype, result: text, errors: errors}, assistant_error) do
+  defp claude_error(%Result{subtype: subtype, result: text, errors: errors}, turn, plan_rejection) do
     message = text || Enum.join(errors, "\n")
+    assistant_error = Turn.last_error(turn)
 
-    if assistant_error == :billing_error and AuthStatus.no_subscription_text?(message),
-      do: :no_subscription,
-      else: {:claude_error, subtype, message}
+    cond do
+      assistant_error == :billing_error and AuthStatus.no_subscription_text?(message) ->
+        :no_subscription
+
+      rejection = turn_rejection(turn, plan_rejection) ->
+        rejection
+
+      assistant_error in [nil, :server_error] and request_timeout?(message) ->
+        :timeout
+
+      true ->
+        {:claude_error, subtype, message}
+    end
+  end
+
+  defp turn_rejection(turn, plan_rejection) do
+    case {Turn.last_error(turn), plan_rejection} do
+      {error, _limit} when error in @auth_errors -> {:claude_auth_error, error}
+      {_error, {:rate_limited, _resets_at} = limit} -> limit
+      {:rate_limit, nil} -> {:rate_limited, nil}
+      _other -> nil
+    end
+  end
+
+  # The CLI reports API timeouts in a failed result's text, not as an SDK error enum.
+  defp request_timeout?(message) do
+    message = String.trim(message)
+    message == "Request timed out." or String.starts_with?(message, "Request timed out. ")
   end
 
   defp stop_finish(reason) when reason in [:max_tokens, :model_context_window_exceeded],

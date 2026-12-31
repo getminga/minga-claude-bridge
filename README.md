@@ -45,9 +45,11 @@ The thinking level you pick in Minga becomes Claude Code's `--effort`: `low`, `m
 
 Each Minga conversation gets one long-running Claude Code process. Follow-up messages and tool results continue that process, so Claude keeps its prompt cache.
 
-Sometimes Claude Code cannot follow a change: you edit or branch the history, reset or compact it, or change the model, effort, instructions, or tools. Then the bridge starts a fresh Claude Code process and carries the earlier conversation over as one transcript message. That import is lossy: earlier thinking and images are left out, and earlier tool calls appear as text. Summary and title requests run in a separate short-lived process with no tools.
+Sometimes Claude Code cannot follow a change: you edit or branch the history, reset or compact it, or change the model, effort, instructions, or tools. Then the bridge starts a fresh Claude Code process and carries over the text and images from the earlier conversation. Earlier tool calls and results are included as history, not run again. The import does not restore Claude Code's cache or earlier thinking. Summary and title requests run in a separate short-lived process with no tools.
 
 Stopping a turn keeps the partial reply and ends that Claude Code process at once. The next message then starts a fresh process the same way, because the stopped prompt is already in the old process's history.
+
+If Claude Code reports a response timeout or makes no progress for five minutes while answering, the bridge stops that process and reports the timeout to Minga. A reply can run longer than five minutes as long as it keeps making progress. Time spent waiting for Minga's tools does not count toward that limit. Minga builds with timeout recovery can retry an unanswered request or offer Continue after a partial reply.
 
 ## Limits
 
@@ -105,7 +107,7 @@ Start Minga with `CLAUDE_BRIDGE_DEBUG=1` to write the raw protocol of each Claud
 - The bridge cannot turn off company-managed Claude Code settings or the hooks they define.
 - Changing instructions or tools forces a fresh Claude Code process and a prompt-cache miss.
 - Running the same conversation from two Minga processes at once is unsupported.
-- A conversation carried over to a fresh process loses earlier thinking and images.
+- A conversation carried over to a fresh process does not restore earlier thinking.
 
 ## Account terms
 
