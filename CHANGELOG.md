@@ -4,9 +4,11 @@ All notable changes to `minga_claude_bridge` are listed here. The format follows
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-30
+
 ### Fixed
 
-- Minga can recover when Claude Code times out or stops responding. The bridge starts the next attempt in a fresh Claude Code process with the earlier conversation and recorded tool results, without running tools again.
+- When Claude Code times out or stops responding, the bridge stops the stalled process. The next attempt starts a fresh process with the earlier conversation and completed tool results, without rerunning those tools. Automatic retry and Continue require a Minga build with [timeout recovery](https://github.com/getminga/minga/pull/6703); older builds show a provider error ([#25](https://github.com/getminga/minga-claude-bridge/pull/25)).
 
 ## [0.2.1] - 2026-12-29
 
@@ -48,6 +50,7 @@ Requires Minga with model routes and plan usage (jsmestad/minga#3734 and #3756),
 - The usage refresh after a turn now runs under the bridge's task supervisor and stops with the extension.
 - A plan label learned from usage now only updates the readiness of the credential it was read with.
 
+[0.2.2]: https://hex.pm/packages/minga_claude_bridge/0.2.2
 [0.2.1]: https://hex.pm/packages/minga_claude_bridge/0.2.1
 [0.2.0]: https://hex.pm/packages/minga_claude_bridge/0.2.0
 [0.1.0]: https://hex.pm/packages/minga_claude_bridge/0.1.0
