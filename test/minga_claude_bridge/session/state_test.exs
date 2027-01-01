@@ -7,6 +7,7 @@ defmodule MingaClaudeBridge.Session.StateTest do
     Assistant,
     ControlRequest,
     ControlResponse,
+    RateLimit,
     Result,
     StreamEvent,
     SystemInit,
@@ -15,6 +16,7 @@ defmodule MingaClaudeBridge.Session.StateTest do
 
   @tools [%{name: "read_file", description: "Read", input_schema: %{"type" => "object"}}]
   @phases [:starting, :idle, :streaming, :awaiting_tool_results, :interrupting, :dead]
+  @now 1_900_000_000
 
   defp init_frame(opts \\ []) do
     %SystemInit{
@@ -219,7 +221,7 @@ defmodule MingaClaudeBridge.Session.StateTest do
        interrupting: {:error, :invalid_phase},
        dead: {:error, :invalid_phase}
      }},
-    {"response timeout", &State.response_timeout/1,
+    {"response timeout", &__MODULE__.input_response_timeout/1,
      %{
        starting: {:error, :invalid_phase},
        idle: {:error, :invalid_phase},
@@ -278,7 +280,14 @@ defmodule MingaClaudeBridge.Session.StateTest do
   end
 
   def input_result(state),
-    do: State.result(state, %Result{subtype: :success, is_error: false, stop_reason: :end_turn})
+    do:
+      State.result(
+        state,
+        %Result{subtype: :success, is_error: false, stop_reason: :end_turn},
+        @now
+      )
+
+  def input_response_timeout(state), do: State.response_timeout(state, @now)
 
   def input_abort(state), do: State.abort(state, :aborted)
   def input_transport_down(state), do: State.transport_down(state, {:claude_exited, 1})
@@ -302,7 +311,7 @@ defmodule MingaClaudeBridge.Session.StateTest do
       state = idle()
 
       assert {:error, {:invalid_phase, :idle}} =
-               State.result(state, %Result{subtype: :success, is_error: false})
+               State.result(state, %Result{subtype: :success, is_error: false}, @now)
 
       assert State.phase_tag(state) == :idle
     end
@@ -422,7 +431,7 @@ defmodule MingaClaudeBridge.Session.StateTest do
 
     test "each new prompt needs its own system/init" do
       {:ok, state, _finish} =
-        State.result(streaming(), %Result{subtype: :success, is_error: false})
+        State.result(streaming(), %Result{subtype: :success, is_error: false}, @now)
 
       {:ok, state, {:prompt, _request}} = State.request(state, prompt())
       start = event({:message_start, %{id: "m", model: "x", usage: nil}})
@@ -563,7 +572,7 @@ defmodule MingaClaudeBridge.Session.StateTest do
 
     test "a tools/call after an aborted turn returned to idle is cancelled" do
       state = awaiting(["t1"]) |> State.abort(:aborted) |> ok!()
-      state = state |> State.result(%Result{subtype: :success, is_error: false}) |> ok!()
+      state = state |> State.result(%Result{subtype: :success, is_error: false}, @now) |> ok!()
       assert {:ok, _state, {:reply, line}} = State.control_request(state, tools_call("c1", "t1"))
 
       assert JSON.decode!(line)["response"]["response"]["mcp_response"]["error"]["code"] ==
@@ -617,10 +626,23 @@ defmodule MingaClaudeBridge.Session.StateTest do
   describe "result" do
     defp finish(result, events \\ []) do
       {:ok, state, {:finish, usage, reason}} =
-        streaming() |> apply_events(events) |> State.result(result)
+        streaming() |> apply_events(events) |> State.result(result, @now)
 
       assert State.phase_tag(state) == :idle
       {usage, reason}
+    end
+
+    test "a rejection stops classifying this turn's failures at its reset" do
+      state = State.rate_limit(streaming(), %RateLimit{status: :rejected, resets_at: @now})
+      result = %Result{subtype: :success, is_error: true, result: "Overloaded"}
+
+      assert {:ok, _, {:finish, _, {:error, {:rate_limited, @now}}}} =
+               State.result(state, result, @now - 1)
+
+      assert {:ok, _, {:finish, _, {:error, {:claude_error, :success, "Overloaded"}}}} =
+               State.result(state, result, @now)
+
+      assert {:ok, _, {:dead, :timeout}} = State.response_timeout(state, @now)
     end
 
     test "maps stop reasons" do

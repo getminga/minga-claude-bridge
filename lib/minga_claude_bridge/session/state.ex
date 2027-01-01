@@ -295,8 +295,11 @@ defmodule MingaClaudeBridge.Session.State do
   @spec rate_limit(t(), RateLimit.t()) :: t()
   def rate_limit(%__MODULE__{phase: {phase, _turn_or_calls}} = state, %RateLimit{} = limit)
       when phase in [:streaming, :awaiting_tool_results] do
-    rejection = if limit.status == :rejected, do: {:rate_limited, limit.resets_at}
-    %{state | plan_rejection: rejection}
+    case limit.status do
+      :rejected -> %{state | plan_rejection: {:rate_limited, limit.resets_at}}
+      status when status in [:allowed, :allowed_warning] -> %{state | plan_rejection: nil}
+      _other -> state
+    end
   end
 
   def rate_limit(%__MODULE__{} = state, %RateLimit{}), do: state
@@ -327,27 +330,28 @@ defmodule MingaClaudeBridge.Session.State do
     do: {:ok, state, {:reply, Wire.control_error(id, "Not supported by the Minga bridge")}}
 
   @doc """
-  Applies the `result` frame that ends a Claude Code turn.
+  Applies the `result` frame that ends a Claude Code turn. `now` is the current Unix time in seconds, used to ignore a plan rejection whose reset has passed.
 
     * While streaming: returns to `:idle` with `{:finish, usage, reason}`.
     * While interrupting: returns to `:idle` with `:interrupted`.
     * While awaiting tool results: Claude Code ended the turn without the results. Returns to `:idle` with `:abandoned`; the awaited calls are dropped.
   """
-  @spec result(t(), Result.t()) ::
+  @spec result(t(), Result.t(), integer()) ::
           {:ok, t(), finish() | :interrupted | :abandoned} | {:error, invalid_phase()}
-  def result(%__MODULE__{phase: {:streaming, turn}} = state, %Result{} = result) do
+  def result(%__MODULE__{phase: {:streaming, turn}} = state, %Result{} = result, now) do
     turn = without_fallback(Turn.end_fallback(turn))
     usage = Turn.usage(turn) || Turn.event_usage(result.usage)
-    {:ok, become_idle(state), {:finish, usage, finish_reason(turn, result, state.plan_rejection)}}
+    rejection = active_rejection(state.plan_rejection, now)
+    {:ok, become_idle(state), {:finish, usage, finish_reason(turn, result, rejection)}}
   end
 
-  def result(%__MODULE__{phase: {:interrupting, _reason}} = state, %Result{}),
+  def result(%__MODULE__{phase: {:interrupting, _reason}} = state, %Result{}, _now),
     do: {:ok, become_idle(state), :interrupted}
 
-  def result(%__MODULE__{phase: {:awaiting_tool_results, _awaited}} = state, %Result{}),
+  def result(%__MODULE__{phase: {:awaiting_tool_results, _awaited}} = state, %Result{}, _now),
     do: {:ok, become_idle(state), :abandoned}
 
-  def result(%__MODULE__{phase: phase}, %Result{}), do: invalid(phase)
+  def result(%__MODULE__{phase: phase}, %Result{}, _now), do: invalid(phase)
 
   @doc """
   Aborts the running request.
@@ -381,17 +385,22 @@ defmodule MingaClaudeBridge.Session.State do
 
   def startup_timeout(%__MODULE__{phase: phase}), do: invalid(phase)
 
-  @doc "Stops a stalled response without reclassifying a known authentication or plan rejection."
-  @spec response_timeout(t()) :: {:ok, t(), {:dead, term()}} | {:error, invalid_phase()}
-  def response_timeout(%__MODULE__{phase: {:streaming, turn}} = state) do
+  @doc "Stops a stalled response without reclassifying an authentication failure or a plan rejection still active at Unix time `now`."
+  @spec response_timeout(t(), integer()) ::
+          {:ok, t(), {:dead, term()}} | {:error, invalid_phase()}
+  def response_timeout(%__MODULE__{phase: {:streaming, turn}} = state, now) do
     reason =
-      turn_rejection(turn, state.plan_rejection) ||
-        if(Turn.last_error(turn) == :billing_error, do: :billing_error, else: :timeout)
+      turn_rejection(turn, active_rejection(state.plan_rejection, now)) ||
+        case Turn.last_error(turn) do
+          :billing_error -> :billing_error
+          :rate_limit -> {:claude_rate_limit, ""}
+          _other -> :timeout
+        end
 
     die(state, reason)
   end
 
-  def response_timeout(%__MODULE__{phase: phase}), do: invalid(phase)
+  def response_timeout(%__MODULE__{phase: phase}, _now), do: invalid(phase)
 
   @doc """
   Accepts a client-initiated control request, such as `get_usage` or `get_context_usage`, while no request is running. Returns `{:error, {:invalid_phase, tag}}` in every other phase, so a control request never interleaves with a turn.
@@ -623,16 +632,21 @@ defmodule MingaClaudeBridge.Session.State do
       assistant_error in [nil, :server_error] and request_timeout?(message) ->
         :timeout
 
+      assistant_error == :rate_limit ->
+        {:claude_rate_limit, message}
+
       true ->
         {:claude_error, subtype, message}
     end
   end
 
+  defp active_rejection({:rate_limited, at}, now) when is_number(at) and at <= now, do: nil
+  defp active_rejection(rejection, _now), do: rejection
+
   defp turn_rejection(turn, plan_rejection) do
     case {Turn.last_error(turn), plan_rejection} do
       {error, _limit} when error in @auth_errors -> {:claude_auth_error, error}
       {_error, {:rate_limited, _resets_at} = limit} -> limit
-      {:rate_limit, nil} -> {:rate_limited, nil}
       _other -> nil
     end
   end

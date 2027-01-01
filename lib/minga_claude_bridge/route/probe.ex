@@ -9,7 +9,7 @@ defmodule MingaClaudeBridge.Route.Probe do
   Claude Code 2.1.330 answers `initialize` whether or not it is signed in. Signed out, `account` holds only `"tokenSource": "none"` and `"apiProvider"`. Signed in through `claude auth login`, `account` carries `subscriptionType` (for example `"Claude Pro"`) and the email. `explicitly_signed_out?/1` treats only `"tokenSource": "none"` or `"loggedIn": false` as signed out so missing or empty account data stays inconclusive rather than clearing models. This was checked with an empty `CLAUDE_CONFIG_DIR` and no token, which never touches the user's own login.
   """
 
-  alias MingaClaudeBridge.{Launch, Session}
+  alias MingaClaudeBridge.{Env, Launch, Session}
   alias MingaClaudeBridge.Route.{AuthStatus, Config}
 
   @inconclusive_label "Claude Code (check inconclusive)"
@@ -35,10 +35,10 @@ defmodule MingaClaudeBridge.Route.Probe do
   @doc """
   Runs one readiness probe with the route credential's `env` and stops it. Returns `{:ok, info}` (see `MingaClaudeBridge.Session.info/1`) as soon as Claude Code answers `initialize`, or `{:error, reason}`, where `reason` is the transport start error (for example `:claude_not_found`), the session's death reason (for example `{:unsupported_version, v}`), or `:timeout`.
   """
-  @spec run(Config.t(), %{optional(String.t()) => String.t()}) ::
+  @spec run(Config.t(), Env.env_map(), Env.credential_key()) ::
           {:ok, MingaClaudeBridge.Session.State.info()} | {:error, term()}
-  def run(%Config{} = config, credential_env) do
-    case start_ready(config, credential_env, "probe-") do
+  def run(%Config{} = config, credential_env, credential_key) do
+    case start_ready(config, credential_env, credential_key, "probe-") do
       {:ok, session, info} ->
         stop(session)
         {:ok, info}
@@ -51,9 +51,9 @@ defmodule MingaClaudeBridge.Route.Probe do
   @doc """
   Starts a probe session owned by the caller and waits for `initialize`. Returns `{:ok, session, info}`; the caller stops the session (`stop/1`), and the session also stops when the caller exits.
   """
-  @spec start_ready(Config.t(), %{optional(String.t()) => String.t()}, String.t()) ::
+  @spec start_ready(Config.t(), Env.env_map(), Env.credential_key(), String.t()) ::
           {:ok, pid(), MingaClaudeBridge.Session.State.info()} | {:error, term()}
-  def start_ready(%Config{} = config, credential_env, key_prefix) do
+  def start_ready(%Config{} = config, credential_env, credential_key, key_prefix) do
     {transport, transport_opts} = config.transport
 
     opts = [
@@ -66,6 +66,8 @@ defmodule MingaClaudeBridge.Route.Probe do
       tools: [],
       min_version: Launch.min_version(),
       persist_session: false,
+      on_rate_limit: GenServer.whereis(config.status),
+      credential_key: credential_key,
       owner: self(),
       idle_timeout: :infinity,
       startup_timeout: config.probe_timeout

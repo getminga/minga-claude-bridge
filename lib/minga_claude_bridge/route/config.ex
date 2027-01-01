@@ -10,6 +10,7 @@ defmodule MingaClaudeBridge.Route.Config do
     * `:probe_timeout` - milliseconds a probe waits for Claude Code's `initialize` answer.
     * `:auth_status` - optional `(config, credential_env -> AuthStatus.result() | :skip)` override for tests. Defaults to `nil`, which runs `claude auth status --json` when `:transport` is `MingaClaudeBridge.Transport.Port` and skips otherwise.
     * `:auth_status_timeout` - milliseconds `claude auth status --json` may run before timing out.
+    * `:host_status` - optional `(route_id -> status | nil)` override for reading Minga's installed route status.
     * `:measure_deadline` - milliseconds a background measurement (plan usage and context windows) may run, including its own Claude Code startup.
     * `:window_ttl` - milliseconds a measured context window stays fresh. Defaults to 24 hours.
     * `:availability_ttl` - milliseconds an availability result is reused.
@@ -28,6 +29,7 @@ defmodule MingaClaudeBridge.Route.Config do
                MingaClaudeBridge.Route.AuthStatus.result() | :skip)
             | nil,
           auth_status_timeout: pos_integer(),
+          host_status: (String.t() -> term()) | nil,
           measure_deadline: pos_integer(),
           window_ttl: non_neg_integer(),
           availability_ttl: non_neg_integer()
@@ -42,6 +44,7 @@ defmodule MingaClaudeBridge.Route.Config do
             probe_timeout: 4_000,
             auth_status: nil,
             auth_status_timeout: 4_000,
+            host_status: nil,
             measure_deadline: 10_000,
             window_ttl: 24 * 60 * 60 * 1000,
             availability_ttl: 30_000

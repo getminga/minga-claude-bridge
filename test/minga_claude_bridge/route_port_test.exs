@@ -278,8 +278,8 @@ defmodule MingaClaudeBridge.RoutePortTest do
       assert Enum.map(windows, &{&1.kind, &1.utilization, &1.status}) == [
                {"five_hour", 0.79, :allowed},
                {"seven_day", 0.8, :warning},
-               {"seven_day_opus", 0.05, :rejected},
-               {"seven_day_sonnet", 1.0, :rejected}
+               {"seven_day_opus", 0.05, :warning},
+               {"seven_day_sonnet", 1.0, :warning}
              ]
     end
 
@@ -363,13 +363,7 @@ defmodule MingaClaudeBridge.RoutePortTest do
 
       # Nothing is known yet, so Minga learns that usage is unknown instead of waiting.
       assert_received {:reported_usage, :reporter, []}
-      key = Route.credential_key(%{})
-
-      assert [_once] =
-               Regex.scan(
-                 ~r/usage check failed for credential #{key} \((timeout|deadline)\)/,
-                 log
-               )
+      assert [_once] = Regex.scan(~r/usage check failed \((timeout|deadline)\)/, log)
 
       assert Enum.all?(Route.models(status: ctx.status), &(&1.context_window == 200_000))
     end

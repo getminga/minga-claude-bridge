@@ -28,7 +28,7 @@ defmodule MingaClaudeBridge.Session do
 
   ## Rate limits
 
-  Each `rate_limit_event` is forwarded to the `:on_rate_limit` target without waiting: a pid receives `{:claude_bridge_rate_limit, session_pid, %MingaClaudeBridge.Wire.RateLimit{}}`, and a one-argument function runs in a separate unlinked task.
+  Each `rate_limit_event` is forwarded to the `:on_rate_limit` target without waiting: a pid receives `{:claude_bridge_rate_limit, session_pid, credential_key, sequence, %MingaClaudeBridge.Wire.RateLimit{}}`, and a one-argument function runs in a separate unlinked task. The observation sequence orders events from different sessions.
 
   ## Logging
 
@@ -39,7 +39,7 @@ defmodule MingaClaudeBridge.Session do
 
   require Logger
 
-  alias MingaClaudeBridge.History
+  alias MingaClaudeBridge.{Env, History}
   alias MingaClaudeBridge.Session.{Event, Request, State}
   alias MingaClaudeBridge.Wire
 
@@ -75,6 +75,7 @@ defmodule MingaClaudeBridge.Session do
           active: active() | nil,
           last_ref: reference() | nil,
           on_rate_limit: rate_limit_target(),
+          credential_key: Env.credential_key() | nil,
           idle_timeout: timeout_ms(),
           interrupt_timeout: non_neg_integer(),
           response_timeout: timeout_ms(),
@@ -104,6 +105,7 @@ defmodule MingaClaudeBridge.Session do
     :active,
     :last_ref,
     :on_rate_limit,
+    :credential_key,
     :idle_timeout,
     :interrupt_timeout,
     :response_timeout,
@@ -127,6 +129,7 @@ defmodule MingaClaudeBridge.Session do
     * `:tools` - the tool declarations for `tools/list` until the first request.
     * `:min_version` - the lowest supported `claude_code_version`, or `nil` to skip the check.
     * `:on_rate_limit` - a pid or a one-argument function. See the module documentation.
+    * `:credential_key` - the opaque key for the credential used to launch Claude Code, included in rate-limit messages.
     * `:idle_timeout` - milliseconds in `:idle` before the session stops, or `:infinity`. Defaults to 15 minutes.
     * `:interrupt_timeout` - milliseconds Claude Code has to end a turn after `interrupt`. Defaults to #{@default_interrupt_timeout}.
     * `:response_timeout` - milliseconds without Claude Code response progress before the CLI stops, or `:infinity`. Defaults to five minutes.
@@ -241,6 +244,7 @@ defmodule MingaClaudeBridge.Session do
               min_version: Keyword.get(opts, :min_version)
             ),
           on_rate_limit: Keyword.get(opts, :on_rate_limit),
+          credential_key: Keyword.get(opts, :credential_key),
           owner_monitor: monitor_owner(Keyword.get(opts, :owner)),
           seen: History.new(),
           launch: Keyword.take(opts, [:model, :effort, :resume, :persist_session]),
@@ -391,7 +395,8 @@ defmodule MingaClaudeBridge.Session do
         {:noreply, apply_dead(session, State.startup_timeout(session.state))}
 
       :response_timeout ->
-        {:noreply, apply_dead(session, State.response_timeout(session.state))}
+        {:noreply,
+         apply_dead(session, State.response_timeout(session.state, System.os_time(:second)))}
     end
   end
 
@@ -484,7 +489,7 @@ defmodule MingaClaudeBridge.Session do
   defp frame(session, %Result{} = result) do
     log_frame("result")
 
-    case State.result(session.state, result) do
+    case State.result(session.state, result, System.os_time(:second)) do
       {:ok, state, {:finish, usage, {:error, :timeout}}} ->
         emit_usage(session, usage)
         kill(%{session | state: state}, :timeout)
@@ -526,8 +531,8 @@ defmodule MingaClaudeBridge.Session do
   end
 
   defp frame(session, %RateLimit{} = rate_limit) do
+    forward_rate_limit(session.on_rate_limit, session.credential_key, rate_limit)
     log_frame("rate_limit_event")
-    forward_rate_limit(session.on_rate_limit, rate_limit)
     %{session | state: State.rate_limit(session.state, rate_limit)}
   end
 
@@ -670,12 +675,14 @@ defmodule MingaClaudeBridge.Session do
 
   defp finish_active(%__MODULE__{active: nil} = session, _reason), do: session
 
-  defp forward_rate_limit(nil, _rate_limit), do: :ok
+  defp forward_rate_limit(nil, _key, _rate_limit), do: :ok
 
-  defp forward_rate_limit(pid, rate_limit) when is_pid(pid),
-    do: send(pid, {:claude_bridge_rate_limit, self(), rate_limit})
+  defp forward_rate_limit(pid, key, rate_limit) when is_pid(pid) do
+    sequence = System.unique_integer([:positive, :monotonic])
+    send(pid, {:claude_bridge_rate_limit, self(), key, sequence, rate_limit})
+  end
 
-  defp forward_rate_limit(fun, rate_limit) when is_function(fun, 1) do
+  defp forward_rate_limit(fun, _key, rate_limit) when is_function(fun, 1) do
     Task.start(fn -> fun.(rate_limit) end)
     :ok
   end

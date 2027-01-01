@@ -10,20 +10,28 @@ defmodule MingaClaudeBridge.Route.AuthStatusTest do
       assert AuthStatus.classify_json(~s({"authMethod":"none"})) == :signed_out
     end
 
-    test "classifies signed-in payloads with a plan label and drops account identity fields" do
-      payload =
-        JSON.encode!(%{
-          "loggedIn" => true,
-          "authMethod" => "claude.ai",
-          "apiProvider" => "firstParty",
-          "subscriptionType" => "max",
-          "email" => "person@example.test",
-          "orgId" => "org-secret-id",
-          "orgName" => "Secret Org",
-          "loginExpiresAt" => "2027-01-01T00:00:00Z"
-        })
+    test "public identity distinguishes organizations but not changes to the display plan" do
+      account = %{
+        "loggedIn" => true,
+        "authMethod" => "claude.ai",
+        "apiProvider" => "firstParty",
+        "subscriptionType" => "max",
+        "email" => "person@example.test",
+        "orgId" => "org-secret-id",
+        "orgName" => "Secret Org",
+        "loginExpiresAt" => "2027-01-01T00:00:00Z"
+      }
 
-      assert {:signed_in, "Claude Max"} = AuthStatus.classify_json(payload)
+      assert {:identified, identity, {:signed_in, "Claude Max"}} =
+               AuthStatus.classify_json(JSON.encode!(account))
+
+      assert {:identified, ^identity, {:signed_in, "Claude Pro"}} =
+               AuthStatus.classify_map(%{account | "subscriptionType" => "pro"})
+
+      assert {:identified, other, {:signed_in, "Claude Max"}} =
+               AuthStatus.classify_map(%{account | "orgId" => "another-org"})
+
+      refute identity == other
 
       assert {:signed_in, "Claude Pro"} =
                AuthStatus.classify_json(
