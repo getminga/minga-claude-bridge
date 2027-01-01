@@ -720,13 +720,18 @@ defmodule MingaClaudeBridge.SessionTest do
       }
     end
 
-    test "are sent to a pid" do
-      ctx = ready(on_rate_limit: self())
+    test "are sent to a pid with the credential key" do
+      {_env, key} = MingaClaudeBridge.Env.bind_credential(%{}, parent_env: %{})
+      ctx = ready(on_rate_limit: self(), credential_key: key)
       push(ctx, rate_limit_frame())
       session = ctx.session
 
-      assert_receive {:claude_bridge_rate_limit, ^session,
+      assert_receive {:claude_bridge_rate_limit, ^session, ^key, first,
                       %RateLimit{status: :allowed_warning, rate_limit_type: :five_hour}}
+
+      push(ctx, rate_limit_frame())
+      assert_receive {:claude_bridge_rate_limit, ^session, ^key, second, %RateLimit{}}
+      assert first < second
     end
 
     test "are passed to a function without blocking the session" do

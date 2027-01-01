@@ -4,6 +4,11 @@ All notable changes to `minga_claude_bridge` are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Reaching the Claude plan limit on one account no longer blocks another account or makes its failures look like quota errors. The account that hit the limit still shows the reset time when Claude Code reports it.
+- Changing the Claude OAuth token no longer sends an existing conversation to the new account. Start a new conversation to use the new token. Tool calls already in flight can finish on the original account.
+
 ## [0.2.2] - 2026-12-30
 
 ### Fixed

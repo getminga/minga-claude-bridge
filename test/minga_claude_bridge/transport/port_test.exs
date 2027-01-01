@@ -96,7 +96,7 @@ defmodule MingaClaudeBridge.Transport.PortTest do
       assert_receive {^ref, {:text, "Hello from fake claude"}}, 5_000
       assert_receive {^ref, {:usage, %{input_tokens: 12, output_tokens: 5}}}, 5_000
       assert_receive {^ref, {:finish, :stop}}, 5_000
-      assert_receive {:claude_bridge_rate_limit, ^session, _rate_limit}, 5_000
+      assert_receive {:claude_bridge_rate_limit, ^session, nil, _sequence, _rate_limit}, 5_000
       refute_received {^ref, {:text, _duplicate}}
     end
 

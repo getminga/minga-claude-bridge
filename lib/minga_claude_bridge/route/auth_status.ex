@@ -9,6 +9,8 @@ defmodule MingaClaudeBridge.Route.AuthStatus do
     * `loggedIn: true` with a non-empty `subscriptionType` -> `{:signed_in, plan_label}` (plan label only, never email, org id, or login metadata).
     * `loggedIn: true` without `subscriptionType` and without an explicit denial -> `:inconclusive`.
     * Malformed JSON, unrecognized shapes, non-zero exit status, or timeouts -> `{:error, reason}`, which callers must treat as transient/inconclusive rather than revocation.
+
+  If the public response identifies a signed-in account, the result also carries an opaque fingerprint. It is safe to compare in memory and contains none of the original fields.
   """
 
   alias MingaClaudeBridge.{Binary, Env, OsProcess, OsUser}
@@ -19,8 +21,9 @@ defmodule MingaClaudeBridge.Route.AuthStatus do
 
   @no_subscription_pattern ~r/no active (?:claude(?: code)? )?subscription|subscription (?:has been |is )?(?:cancel(?:l)?ed|expired|inactive|required)|requires? an? active (?:claude(?: code)? )?subscription|does not have (?:an? active )?(?:claude(?: code)? )?subscription|without an? active (?:claude(?: code)? )?subscription|not entitled to (?:use )?claude(?: code)?\b/i
 
-  @typedoc "Safe classification of `claude auth status --json`. Carries no email, org id, token, or raw payload."
-  @type result ::
+  @typedoc "A public login observation may carry an opaque account fingerprint, never email, org id, token, or raw payload."
+  @type result :: classification() | {:identified, binary(), classification()}
+  @type classification ::
           :signed_out
           | {:no_subscription, :explicit}
           | {:signed_in, String.t()}
@@ -53,12 +56,7 @@ defmodule MingaClaudeBridge.Route.AuthStatus do
   end
 
   @doc "Classifies raw JSON stdout from `claude auth status --json`."
-  @spec classify_json(binary()) ::
-          :signed_out
-          | {:no_subscription, :explicit}
-          | {:signed_in, String.t()}
-          | :inconclusive
-          | {:error, :invalid_json | :unrecognized}
+  @spec classify_json(binary()) :: result()
   def classify_json(output) when is_binary(output) do
     case JSON.decode(output) do
       {:ok, map} when is_map(map) -> classify_map(map)
@@ -68,24 +66,23 @@ defmodule MingaClaudeBridge.Route.AuthStatus do
   end
 
   @doc "Classifies a decoded `claude auth status --json` object without retaining account fields."
-  @spec classify_map(map()) ::
-          :signed_out
-          | {:no_subscription, :explicit}
-          | {:signed_in, String.t()}
-          | :inconclusive
-          | {:error, :unrecognized}
+  @spec classify_map(map()) :: result()
   def classify_map(%{"loggedIn" => false}), do: :signed_out
 
   def classify_map(%{"loggedIn" => true} = map) do
-    cond do
-      no_entitlement_account?(map) ->
-        {:no_subscription, :explicit}
+    classification =
+      cond do
+        no_entitlement_account?(map) -> {:no_subscription, :explicit}
+        plan = plan_label(map) -> {:signed_in, plan}
+        true -> :inconclusive
+      end
 
-      plan = plan_label(map) ->
-        {:signed_in, plan}
+    case account_identity(map) do
+      nil ->
+        classification
 
-      true ->
-        :inconclusive
+      identity ->
+        {:identified, :crypto.hash(:sha256, :erlang.term_to_binary(identity)), classification}
     end
   end
 
@@ -94,6 +91,36 @@ defmodule MingaClaudeBridge.Route.AuthStatus do
   end
 
   def classify_map(_other), do: {:error, :unrecognized}
+
+  defp account_identity(%{"authMethod" => "none"}), do: nil
+
+  defp account_identity(map) do
+    case public_field(map, ["accountUuid", "accountId"]) do
+      nil -> email_and_org(map)
+      account -> {:account, account}
+    end
+  end
+
+  defp email_and_org(map) do
+    case {public_field(map, ["email"]), public_field(map, ["orgId", "organizationId"])} do
+      {email, org} when is_binary(email) and is_binary(org) ->
+        {:email_and_org, String.downcase(email), org}
+
+      _unidentified ->
+        nil
+    end
+  end
+
+  defp public_field(map, fields), do: Enum.find_value(fields, &nonempty(Map.get(map, &1)))
+
+  defp nonempty(value) when is_binary(value) do
+    case String.trim(value) do
+      "" -> nil
+      value -> value
+    end
+  end
+
+  defp nonempty(_missing), do: nil
 
   @doc "Returns true only when a map contains an explicit no-subscription or revoked-entitlement signal. Missing plan labels return false."
   @spec no_entitlement_account?(map() | nil) :: boolean()

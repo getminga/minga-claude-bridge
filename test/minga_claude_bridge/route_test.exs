@@ -1,11 +1,13 @@
 defmodule MingaClaudeBridge.RouteTest do
   use ExUnit.Case, async: true
 
-  alias MingaAgent.InferenceRoute.{ConversationRef, Message, Model, Options, Request, Response}
+  alias MingaAgent.InferenceRoute.{ConversationRef, Credential, Message, Model, Options}
+  alias MingaAgent.InferenceRoute.{Request, Response}
   alias MingaAgent.InferenceRoute.{ToolCall, ToolDeclaration, Usage}
-  alias MingaClaudeBridge.{Route, Status}
-  alias MingaClaudeBridge.Route.{Config, Mapping}
+  alias MingaClaudeBridge.{Env, Route, Status}
+  alias MingaClaudeBridge.Route.{AuthStatus, Config, Mapping}
   alias MingaClaudeBridge.Transport.Scripted
+  alias MingaClaudeBridge.Wire.RateLimit
 
   @tool %ToolDeclaration{
     name: "read_file",
@@ -32,7 +34,7 @@ defmodule MingaClaudeBridge.RouteTest do
 
     config =
       Config.load(
-        transport: {Scripted, controller: test},
+        transport: {Scripted, controller: test, parent_env: %{}},
         registry: registry,
         supervisor: supervisor,
         status: status,
@@ -78,7 +80,7 @@ defmodule MingaClaudeBridge.RouteTest do
         request_id: 1,
         purpose: Keyword.get(opts, :purpose, :turn)
       },
-      credential: nil
+      credential: Keyword.get(opts, :credential)
     }
   end
 
@@ -722,7 +724,7 @@ defmodule MingaClaudeBridge.RouteTest do
       response = Route.stream(request(messages), config)
       assert written(cc)["response"]["request_id"] == "c-t1"
       assert [{:finish, {:error, {:rate_limited, ^resets_at} = reason}}] = events!(response)
-      assert {:rate_limited, _message} = Route.classify_error(reason)
+      assert {:usage_limit_reached, _message} = Route.classify_error(reason)
     end
   end
 
@@ -812,7 +814,8 @@ defmodule MingaClaudeBridge.RouteTest do
     end
 
     test "a failed refresh keeps the known windows", %{config: config} do
-      :ok = Status.put_usage(config.status, :other, usage_body(30))
+      {_env, key} = Env.bind_credential(%{}, parent_env: %{})
+      :ok = Status.put_usage(config.status, key, usage_body(30))
       assert_receive {:reported_usage, :reporter, [%{kind: "five_hour"}]}
 
       {_events, cc, _line} = first_turn(config, [user("hello")], text_reply("Hi"))
@@ -848,39 +851,394 @@ defmodule MingaClaudeBridge.RouteTest do
   end
 
   describe "rate limits" do
-    test "a rejected limit reports the route unavailable, an allowed one ready again", %{
-      config: config
-    } do
-      response = Route.stream(request([user("hello")]), config)
-      cc = started()
-      _prompt = written(cc)
+    defp credential(account), do: %Credential{env: %{"CLAUDE_CODE_OAUTH_TOKEN" => account}}
 
-      rejected = %{
+    defp credential_key(%Credential{env: env}) do
+      {_env, key} = Env.bind_credential(env, parent_env: %{})
+      key
+    end
+
+    defp rate_event(status, resets_at \\ nil) do
+      %{
         "type" => "rate_limit_event",
         "rate_limit_info" => %{
-          "status" => "rejected",
-          "resetsAt" => 1_900_000_000,
+          "status" => status,
+          "resetsAt" => resets_at,
           "rateLimitType" => "five_hour"
         }
       }
+    end
 
-      limit_result = %{
-        "type" => "result",
-        "subtype" => "success",
-        "is_error" => true,
-        "result" => "Claude AI usage limit reached"
+    defp failed_result(text) do
+      %{"type" => "result", "subtype" => "success", "is_error" => true, "result" => text}
+    end
+
+    test "a rejection blocks only its own credential and recoveries are independent", %{
+      config: config
+    } do
+      a = credential("test-account-a")
+      b = credential("test-account-b")
+      resets_a = System.os_time(:second) + 3_600
+      resets_b = resets_a + 3_600
+      messages = [user("hello")]
+
+      {events, cc_a, _line} =
+        first_turn(config, messages, [rate_event("rejected", resets_a), failed_result("Denied")],
+          credential: a
+        )
+
+      assert [{:finish, {:error, {:rate_limited, ^resets_a} = reason}}] = events
+      assert {:usage_limit_reached, remedy_a} = Route.classify_error(reason)
+      assert remedy_a =~ "resets at"
+      assert_receive {:reported_usage, :reporter, [%{kind: "five_hour", status: :warning}]}
+      refute_received {:reported, :reporter, {:unavailable, :rate_limited, _remedy}}
+
+      assert {:unavailable, :rate_limited, ^remedy_a} =
+               Route.availability("claude_bridge", a, config)
+
+      assert {{:ready, _label}, :keep_models} = Route.discover(config, a)
+
+      assert [{:finish, {:error, {:rate_limited, ^resets_a}}}] =
+               request(messages, credential: a) |> Route.stream(config) |> events!()
+
+      refute_received {:scripted_started, _ref, _session, _opts}
+
+      {events, _cc_b, _line} =
+        first_turn(config, messages, [failed_result("Overloaded")],
+          conversation: "conv-b",
+          credential: b
+        )
+
+      assert [{:finish, {:error, {:claude_error, :success, "Overloaded"} = reason}}] = events
+      assert {:provider_error, _message} = Route.classify_error(reason)
+
+      {events, cc_b, _line} =
+        first_turn(
+          config,
+          messages,
+          [synthetic_error("rate_limit", "API rate limit"), failed_result("API rate limit")],
+          conversation: "conv-b",
+          credential: b
+        )
+
+      assert [{:finish, {:error, transient}}] = events
+      assert {:rate_limited, _message} = Route.classify_error(transient)
+      assert [%{status: :warning}] = Status.plan_windows(config.status)
+
+      # B's readiness probe reports recovery. It must neither clear A's cutoff nor inherit A's usage.
+      task = Task.async(fn -> Route.availability("claude_bridge", b, config) end)
+      probe = started_without_init()
+      assert probe.opts[:credential_env] == b.env
+      push(probe, [rate_event("allowed"), init_response()])
+      assert {:ready, "Claude Pro"} = Task.await(task)
+
+      assert_receive {:reported_usage, :reporter,
+                      [%{kind: "five_hour", status: :allowed, utilization: +0.0}]}
+
+      assert {:unavailable, :rate_limited, ^remedy_a} =
+               Route.availability("claude_bridge", a, config)
+
+      push(cc_b, rate_event("rejected", resets_b))
+      assert_receive {:reported_usage, :reporter, [%{kind: "five_hour", status: :warning}]}
+
+      push(cc_a, rate_event("allowed"))
+      assert_receive {:reported_usage, :reporter, [%{kind: "five_hour", status: :allowed}]}
+
+      {events, _cc, _line} = first_turn(config, messages, text_reply("Back"), credential: a)
+      assert [{:text, "Back"}, {:usage, _usage}, {:finish, :stop}] = events
+
+      assert [{:finish, {:error, {:rate_limited, ^resets_b}}}] =
+               request(messages, conversation: "conv-b", credential: b)
+               |> Route.stream(config)
+               |> events!()
+
+      assert_receive {:reported_usage, :reporter, [%{kind: "five_hour", status: :warning}]}
+
+      push(cc_b, rate_event("allowed"))
+      assert_receive {:reported_usage, :reporter, [%{kind: "five_hour", status: :allowed}]}
+      assert {:ready, "Claude Pro"} = Route.availability("claude_bridge", b, config)
+    end
+
+    test "an isolated request records rejection for the credential it launched", %{config: config} do
+      a = credential("test-account-a")
+      resets_at = System.os_time(:second) + 3_600
+
+      {events, _cc, _line} =
+        first_turn(
+          config,
+          [user("Summarize.")],
+          [rate_event("rejected", resets_at), failed_result("Denied")],
+          purpose: :summary,
+          credential: a
+        )
+
+      assert [{:finish, {:error, {:rate_limited, ^resets_at}}}] = events
+      assert_receive {:reported_usage, :reporter, [%{status: :warning}]}
+
+      assert [{:finish, {:error, {:rate_limited, ^resets_at}}}] =
+               request([user("Title?")], purpose: :title, credential: a)
+               |> Route.stream(config)
+               |> events!()
+
+      refute_received {:scripted_started, _ref, _session, _opts}
+    end
+
+    test "an expired rejection does not classify an unrelated failed result or block a new turn",
+         %{config: config} do
+      a = credential("test-account-a")
+      resets_at = System.os_time(:second) - 1
+      messages = [user("hello")]
+
+      reply = [rate_event("rejected", resets_at), failed_result("Overloaded")]
+      {events, _cc, _line} = first_turn(config, messages, reply, credential: a)
+
+      assert [{:finish, {:error, {:claude_error, :success, "Overloaded"}}}] = events
+
+      {events, _cc, _line} =
+        first_turn(config, messages, text_reply("Hi"), credential: a)
+
+      assert [{:text, "Hi"}, {:usage, _usage}, {:finish, :stop}] = events
+    end
+
+    test "rotation still settles held tools but never sends known history under the new token", %{
+      config: config
+    } do
+      a = credential("test-account-a")
+      b = credential("test-account-b")
+      input = user("read it")
+      {events, cc_a, _line} = first_turn(config, [input], tool_reply("t1"), credential: a)
+      assert [{:tool_call, call}, {:usage, _usage}, {:finish, :tool_calls}] = events
+
+      history = [input, assistant([{:tool_call, call}]), tool_result("t1", "private result")]
+      response = Route.stream(request(history, credential: b), config)
+      assert %{"response" => %{"request_id" => "c-t1"}} = written(cc_a)
+      refute_received {:scripted_started, _ref, _session, _opts}
+
+      resets_at = System.os_time(:second) + 3600
+      push(cc_a, [rate_event("rejected", resets_at), failed_result("Denied")])
+      assert [{:finish, {:error, {:rate_limited, ^resets_at}}}] = events!(response)
+      assert_receive {:reported_usage, :reporter, [%{status: :warning}]}
+
+      assert {:unavailable, :rate_limited, _remedy} =
+               Route.availability("claude_bridge", a, config)
+
+      # The binding must still hold after the old Claude Code session is gone.
+      GenServer.stop(cc_a.session)
+
+      for purpose <- [:turn, :summary, :title] do
+        assert [{:finish, {:error, :credential_changed}}] =
+                 request(history ++ [user("continue")], credential: b, purpose: purpose)
+                 |> Route.stream(config)
+                 |> events!()
+      end
+
+      refute_received {:scripted_started, _ref, _session, _opts}
+
+      {events, cc_b, prompt} =
+        first_turn(config, [user("New chat")], text_reply("Hi"),
+          conversation: "conv-b",
+          credential: b
+        )
+
+      assert cc_b.opts[:credential_env] == b.env
+      assert user_text(prompt) == "New chat"
+      assert [{:text, "Hi"}, {:usage, _usage}, {:finish, :stop}] = events
+    end
+
+    test "inherited and explicitly set OAuth tokens share limits across launch settings", %{
+      config: config
+    } do
+      token = "test-inherited"
+      {transport, opts} = config.transport
+
+      config = %{
+        config
+        | transport: {transport, Keyword.put(opts, :parent_env, credential(token).env)}
       }
 
-      push(cc, [system_init(), rejected, limit_result])
-      assert [{:finish, {:error, {:rate_limited, 1_900_000_000}} = finish}] = events!(response)
-      assert_receive {:reported, :reporter, {:unavailable, :rate_limited, remedy}}
-      assert remedy =~ "2030-03-17"
+      resets_at = System.os_time(:second) + 3600
+      reply = [rate_event("rejected", resets_at), failed_result("Denied")]
+      {events, cc, _prompt} = first_turn(config, [user("hello")], reply)
+      assert cc.opts[:credential_env] == credential(token).env
+      assert [{:finish, {:error, {:rate_limited, ^resets_at}}}] = events
 
-      {:error, reason} = finish
-      assert {:rate_limited, _message} = Route.classify_error(reason)
+      same = %Credential{
+        env: Map.put(credential(token).env, "HTTPS_PROXY", "http://proxy.example")
+      }
 
-      push(cc, %{"type" => "rate_limit_event", "rate_limit_info" => %{"status" => "allowed"}})
-      assert_receive {:reported, :reporter, {:ready, _label}}
+      assert {:unavailable, :rate_limited, _remedy} =
+               Route.availability("claude_bridge", same, config)
+
+      # An explicit removal selects the implicit local login instead of the inherited token.
+      removed = credential("")
+
+      {events, cc, _prompt} =
+        first_turn(config, [user("hello")], text_reply("Hi"),
+          conversation: "local",
+          credential: removed
+        )
+
+      assert cc.opts[:credential_env] == removed.env
+      assert [{:text, "Hi"}, {:usage, _}, {:finish, :stop}] = events
+    end
+
+    test "a default login stays limited until the reset or an explicitly rechecked account change",
+         %{config: config} do
+      auth = fn id ->
+        AuthStatus.classify_map(%{
+          "loggedIn" => true,
+          "accountUuid" => id,
+          "subscriptionType" => "pro"
+        })
+      end
+
+      test = self()
+      account = start_supervised!({Agent, fn -> auth.("test-account-a") end})
+
+      config = %{
+        config
+        | auth_status: fn _, _ ->
+            send(test, :checked_auth)
+            Agent.get(account, & &1)
+          end
+      }
+
+      messages = [user("hello")]
+      resets_at = System.os_time(:second) + 3600
+      reply = [rate_event("rejected", resets_at), failed_result("Denied")]
+      {events, _cc, _prompt} = first_turn(config, messages, reply)
+      assert_receive :checked_auth
+      assert [{:finish, {:error, {:rate_limited, ^resets_at} = reason}}] = events
+      assert {:usage_limit_reached, _message} = Route.classify_error(reason)
+
+      assert [{:finish, {:error, {:rate_limited, ^resets_at}}}] =
+               request(messages) |> Route.stream(config) |> events!()
+
+      refute_received :checked_auth
+      assert {{:ready, _label}, :keep_models} = Route.discover(config, nil)
+      assert_receive :checked_auth
+      refute_received {:scripted_started, _ref, _session, _opts}
+
+      Agent.update(account, fn _ -> :inconclusive end)
+      assert {{:ready, _label}, :keep_models} = Route.discover(config, nil)
+      assert_receive :checked_auth
+      refute_received {:scripted_started, _ref, _session, _opts}
+
+      Agent.update(account, fn _ -> auth.("test-account-b") end)
+      task = Task.async(fn -> Route.discover(config, nil) end)
+      _probe = started()
+      assert {{:ready, "Claude Pro"}, [_ | _]} = Task.await(task)
+      assert_receive :checked_auth
+
+      {events, _cc, _prompt} =
+        first_turn(config, messages, text_reply("Hi"), conversation: "new-account")
+
+      assert [{:text, "Hi"}, {:usage, _}, {:finish, :stop}] = events
+      refute_received :checked_auth
+    end
+
+    test "learning a local login identity keeps the cutoff but a confirmed later switch does not",
+         %{
+           config: config
+         } do
+      account = start_supervised!({Agent, fn -> :inconclusive end})
+      config = %{config | auth_status: fn _, _ -> Agent.get(account, & &1) end}
+      messages = [user("hello")]
+      resets_at = System.os_time(:second) + 3600
+
+      {events, _cc, _prompt} =
+        first_turn(config, messages, [rate_event("rejected", resets_at), failed_result("Denied")])
+
+      assert [{:finish, {:error, {:rate_limited, ^resets_at}}}] = events
+      assert {{:ready, _label}, :keep_models} = Route.discover(config, nil)
+
+      assert [{:finish, {:error, {:rate_limited, ^resets_at}}}] =
+               request(messages) |> Route.stream(config) |> events!()
+
+      refute_received {:scripted_started, _ref, _session, _opts}
+
+      auth = fn id ->
+        AuthStatus.classify_map(%{
+          "loggedIn" => true,
+          "accountUuid" => id,
+          "subscriptionType" => "pro"
+        })
+      end
+
+      Agent.update(account, fn _ -> auth.("initial-account") end)
+      assert {{:ready, _label}, :keep_models} = Route.discover(config, nil)
+
+      assert [{:finish, {:error, {:rate_limited, ^resets_at}}}] =
+               request(messages, conversation: "same-account")
+               |> Route.stream(config)
+               |> events!()
+
+      refute_received {:scripted_started, _ref, _session, _opts}
+
+      Agent.update(account, fn _ -> auth.("different-account") end)
+      task = Task.async(fn -> Route.discover(config, nil) end)
+      _probe = started()
+      assert {{:ready, "Claude Pro"}, [_ | _]} = Task.await(task)
+
+      {events, _cc, _prompt} =
+        first_turn(config, messages, text_reply("Hi"), conversation: "identified-account")
+
+      assert [{:text, "Hi"}, {:usage, _}, {:finish, :stop}] = events
+    end
+
+    test "another subprocess cannot clear or shorten a cutoff for the same credential", %{
+      config: config
+    } do
+      token = credential("test-account-a")
+      messages = [user("hello")]
+      older = Route.stream(request(messages, credential: token), config)
+      old_cc = started()
+      _prompt = written(old_cc)
+
+      resets_at = System.os_time(:second) + 3600
+
+      {events, newer_cc, _prompt} =
+        first_turn(config, messages, [rate_event("rejected", resets_at), failed_result("Denied")],
+          conversation: "newer",
+          credential: token
+        )
+
+      assert [{:finish, {:error, {:rate_limited, ^resets_at}}}] = events
+      assert_receive {:reported_usage, :reporter, [%{status: :warning}]}
+
+      push(old_cc, [system_init(), rate_event("allowed")])
+      assert_receive {:reported_usage, :reporter, [%{status: :allowed}]}
+
+      assert [{:finish, {:error, {:rate_limited, ^resets_at}}}] =
+               request(messages, conversation: "next", credential: token)
+               |> Route.stream(config)
+               |> events!()
+
+      earlier = resets_at - 1800
+      push(old_cc, [rate_event("rejected", earlier), failed_result("Denied")])
+      assert [{:finish, {:error, {:rate_limited, ^earlier}}}] = events!(older)
+      assert_receive {:reported_usage, :reporter, [%{status: :warning}]}
+
+      assert [{:finish, {:error, {:rate_limited, ^resets_at}}}] =
+               request(messages, conversation: "next", credential: token)
+               |> Route.stream(config)
+               |> events!()
+
+      push(newer_cc, rate_event("allowed"))
+      assert_receive {:reported_usage, :reporter, [%{status: :allowed}]}
+
+      assert [{:finish, {:error, {:rate_limited, ^earlier}}}] =
+               request(messages, conversation: "next", credential: token)
+               |> Route.stream(config)
+               |> events!()
+
+      push(old_cc, rate_event("allowed"))
+      assert_receive {:reported_usage, :reporter, [%{status: :allowed}]}
+
+      {events, _cc, _prompt} =
+        first_turn(config, messages, text_reply("Back"), conversation: "next", credential: token)
+
+      assert [{:text, "Back"}, {:usage, _}, {:finish, :stop}] = events
     end
   end
 
@@ -890,13 +1248,16 @@ defmodule MingaClaudeBridge.RouteTest do
     } do
       resets_at = System.os_time(:second) + 3_600
 
-      Status.rate_limit(config.status, %MingaClaudeBridge.Wire.RateLimit{
+      credential = credential("test-account-a")
+      sequence = System.unique_integer([:positive, :monotonic])
+
+      Status.rate_limit(config.status, credential_key(credential), sequence, %RateLimit{
         status: :rejected,
         resets_at: resets_at
       })
 
       assert {:unavailable, :rate_limited, remedy} =
-               Route.availability("claude_bridge", nil, config)
+               Route.availability("claude_bridge", credential, config)
 
       assert remedy =~ "resets at"
       refute_received {:scripted_started, _ref, _session, _opts}
@@ -910,9 +1271,11 @@ defmodule MingaClaudeBridge.RouteTest do
         {{:transport_start_failed, :claude_not_found}, :unreachable, "Install it"},
         {:not_signed_in, :auth_failed, "claude auth login"},
         {:no_subscription, :auth_failed, "Manage your subscription"},
-        {{:rate_limited, nil}, :rate_limited, "Wait for it to reset"},
-        {{:rate_limited, 1_900_000_000}, :rate_limited, "resets at 2030-03-17"},
-        {{:claude_error, :success, "Claude AI usage limit reached"}, :rate_limited, "plan limit"},
+        {{:rate_limited, nil}, :usage_limit_reached, "Wait for it to reset"},
+        {{:rate_limited, 1_900_000_000}, :usage_limit_reached, "resets at 2030-03-17"},
+        {{:claude_error, :success, "Claude AI usage limit reached"}, :usage_limit_reached,
+         "plan limit"},
+        {{:claude_rate_limit, "API rate limit"}, :rate_limited, "temporarily rate limited"},
         {{:claude_error, :success, "Overloaded"}, :provider_error, "Overloaded"},
         {{:claude_exited, 1}, :provider_error, "Send the message again"},
         {{:session_dead, {:claude_exited, 1}}, :provider_error, "Send the message again"},
@@ -1025,19 +1388,75 @@ defmodule MingaClaudeBridge.RouteTest do
       assert [%{id: "sonnet"}] = Route.models(status: config.status)
     end
 
-    test "active plan limit keeps models and reset context distinct from revocation", %{
+    test "active plan limit keeps models and does not publish a shared denial", %{
       config: config
     } do
       Status.put_models(config.status, [%{"value" => "sonnet", "displayName" => "Sonnet"}])
       resets_at = System.os_time(:second) + 3_600
 
-      Status.rate_limit(config.status, %MingaClaudeBridge.Wire.RateLimit{
+      a = credential("test-account-a")
+      b = credential("test-account-b")
+      :ok = Status.confirm_discovery(config.status, credential_key(b), "Claude Pro", [])
+      :ok = Status.put(config.status, credential_key(a), {:ready, "Claude Max"})
+      Status.put_models(config.status, [%{"value" => "sonnet", "displayName" => "Sonnet"}])
+      sequence = System.unique_integer([:positive, :monotonic])
+
+      Status.rate_limit(config.status, credential_key(a), sequence, %RateLimit{
         status: :rejected,
         resets_at: resets_at
       })
 
-      assert {{:unavailable, :rate_limited, remedy}, :keep_models} = Route.discover(config, nil)
-      assert remedy =~ "resets at"
+      assert {{:ready, "Claude Pro"}, :keep_models} = Route.discover(config, a)
+      assert [%{id: "sonnet"}] = Route.models(status: config.status)
+      refute_received {:scripted_started, _ref, _session, _opts}
+    end
+
+    test "limited discovery preserves the host's installed label over a discarded probe", %{
+      config: config
+    } do
+      a = credential("test-account-a")
+
+      config = %{
+        config
+        | host_status: fn "claude_bridge" -> %{availability: {:ready, "Claude Pro"}} end
+      }
+
+      :ok = Status.confirm_discovery(config.status, credential_key(a), "Claude Max", [])
+      sequence = System.unique_integer([:positive, :monotonic])
+
+      Status.rate_limit(config.status, credential_key(a), sequence, %RateLimit{
+        status: :rejected,
+        resets_at: System.os_time(:second) + 3600
+      })
+
+      assert {{:ready, "Claude Pro"}, :keep_models} = Route.discover(config, a)
+      refute_received {:scripted_started, _ref, _session, _opts}
+    end
+
+    test "a newly rejected probe cannot replace the previously confirmed shared account", %{
+      config: config
+    } do
+      b = credential("test-account-b")
+      a = credential("test-account-a")
+      sonnet = [%{"value" => "sonnet", "displayName" => "Sonnet"}]
+
+      task = Task.async(fn -> Route.discover(config, b) end)
+      probe = started_without_init()
+      push(probe, put_in(init_response(), ["response", "response", "models"], sonnet))
+      assert {{:ready, "Claude Pro"}, [%{id: "sonnet"}]} = Task.await(task)
+
+      task = Task.async(fn -> Route.discover(config, a) end)
+      probe = started_without_init()
+
+      response =
+        put_in(init_response()["response"]["response"], %{
+          "account" => %{"subscriptionType" => "Claude Max"},
+          "models" => [%{"value" => "opus", "displayName" => "Opus"}],
+          "claude_code_version" => "2.1.330"
+        })
+
+      push(probe, [rate_event("rejected", System.os_time(:second) + 3600), response])
+      assert {{:ready, "Claude Pro"}, :keep_models} = Task.await(task)
       assert [%{id: "sonnet"}] = Route.models(status: config.status)
     end
 

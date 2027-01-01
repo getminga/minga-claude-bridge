@@ -3,8 +3,8 @@ defmodule MingaClaudeBridge.Status do
   Holds the route's last known readiness and plan limits, and reports changes to Minga.
 
     * Availability results are cached per credential for a short time, so opening `/model` repeatedly does not start Claude Code every time.
-    * Sessions send their `rate_limit_event`s here. A `rejected` status reports the route as `{:unavailable, :rate_limited, remedy}` with the reset time; the next allowed status reports it ready again with the last plan label.
-    * Plan windows (`MingaAgent.InferenceRoute.PlanWindow`) come from `get_usage` answers (`put_usage/2`) and rate-limit events, merged by `MingaClaudeBridge.Route.PlanUsage`. Every change is reported with `Minga.Extension.ModelRoutes.report_usage/2`.
+    * Sessions send credential-scoped `rate_limit_event`s here. A rejection with a future reset blocks new requests for that credential until it resets or the same subprocess reports recovery for the same quota window. Minga's shared route readiness cannot represent an individual credential's quota.
+    * Plan windows (`MingaAgent.InferenceRoute.PlanWindow`) come from `get_usage` answers (`put_usage/3`) and rate-limit events, merged by `MingaClaudeBridge.Route.PlanUsage` for the same credential. Minga displays the last reported set of windows.
     * The route lists models using the last probe's model list and measured context windows. Windows are cached per credential and model with their measurement time.
     * Background measurements run under a `Task.Supervisor`, at most one per credential at a time (`start_measurement/3`).
 
@@ -13,6 +13,7 @@ defmodule MingaClaudeBridge.Status do
 
   use GenServer
 
+  alias MingaClaudeBridge.Env
   alias MingaClaudeBridge.Route.{PlanUsage, Probe}
   alias MingaClaudeBridge.Wire.RateLimit
 
@@ -48,6 +49,12 @@ defmodule MingaClaudeBridge.Status do
   @doc "Caches an availability result for `key`."
   @spec put(GenServer.server(), term(), availability()) :: :ok
   def put(server, key, availability), do: call(server, {:put, key, availability}, :ok)
+
+  @doc "Confirms a ready catalog for discovery, unless quota was reported during that probe."
+  @spec confirm_discovery(GenServer.server(), Env.credential_key(), String.t(), [map()]) ::
+          :ok | {:limited, String.t()}
+  def confirm_discovery(server, key, label, models),
+    do: call(server, {:confirm_discovery, key, label, models}, :ok)
 
   @doc "Records a confirmed no-subscription denial for credential `key`: caches it, clears hidden models when no other credential is ready, and reports it to Minga."
   @spec no_subscription(GenServer.server(), term(), String.t()) :: :ok
@@ -91,7 +98,7 @@ defmodule MingaClaudeBridge.Status do
   @doc """
   Records a `get_usage` answer read with credential `key`: refreshes every plan window and reports them. An answer without windows reports an empty list, so Minga clears stale windows.
 
-  When the account's own answer named no plan and this credential's last check was ready, the plan the usage names is reported as the new ready label.
+  The plan name can inform the next discovery for this credential. Background usage never changes the host's selected account.
   """
   @spec put_usage(GenServer.server(), term(), map()) :: :ok
   def put_usage(server, key, answer) when is_map(answer),
@@ -103,18 +110,49 @@ defmodule MingaClaudeBridge.Status do
   @spec usage_failed(GenServer.server()) :: :ok
   def usage_failed(server), do: call(server, :usage_failed, :ok)
 
-  @doc "Returns the current plan windows in display order."
+  @doc "Returns the last reported plan windows in display order."
   @spec plan_windows(GenServer.server()) :: [MingaAgent.InferenceRoute.PlanWindow.t()]
   def plan_windows(server), do: call(server, :plan_windows, [])
 
-  @doc "Returns the latest rate-limit event, or `nil`."
-  @spec latest_rate_limit(GenServer.server()) :: RateLimit.t() | nil
-  def latest_rate_limit(server), do: call(server, :latest_rate_limit, nil)
+  @doc "Shows this credential's plan windows if Minga is displaying another credential's."
+  @spec use_plan_windows(GenServer.server(), term()) :: :ok
+  def use_plan_windows(server, key), do: call(server, {:use_plan_windows, key}, :ok)
 
-  @doc "Records a rate-limit event, as sessions do with their `:on_rate_limit` pid."
-  @spec rate_limit(GenServer.server(), RateLimit.t()) :: :ok
-  def rate_limit(server, %RateLimit{} = rate_limit) do
-    GenServer.cast(server, {:rate_limit, rate_limit})
+  @doc "Returns the last confirmed shared ready label, or the generic route label before any confirmation."
+  @spec ready_label(GenServer.server()) :: String.t()
+  def ready_label(server), do: call(server, :ready_label, "Claude Code")
+
+  @doc "Binds an identified conversation to its first credential for the lifetime of the bridge."
+  @spec bind_conversation(GenServer.server(), String.t(), Env.credential_key()) ::
+          :ok | {:error, :credential_changed | :credential_binding_unavailable}
+  def bind_conversation(server, id, key) do
+    call(
+      server,
+      {:bind_conversation, id, Env.quota_key(key)},
+      {:error, :credential_binding_unavailable}
+    )
+  end
+
+  @doc "Returns the known active plan limit for this credential, or `nil`."
+  @spec active_limit(GenServer.server(), term()) :: {:rate_limited, number()} | nil
+  def active_limit(server, key), do: call(server, {:active_limit, Env.quota_key(key)}, nil)
+
+  @doc "Returns the latest observed local login for these launch settings, or `:unprobed`."
+  @spec local_credential(GenServer.server(), Env.credential_key()) ::
+          Env.credential_key() | :unprobed
+  def local_credential(server, {:local_login, launch_key}),
+    do: call(server, {:local_credential, launch_key}, :unprobed)
+
+  @doc "Updates the local identity only on a positive account observation."
+  @spec observe_local_login(GenServer.server(), Env.credential_key(), binary() | nil) ::
+          Env.credential_key()
+  def observe_local_login(server, {:local_login, launch_key} = key, identity),
+    do: call(server, {:observe_local_login, launch_key, identity}, key)
+
+  @doc "Records a credential's rate-limit event with its observation order."
+  @spec rate_limit(GenServer.server(), Env.credential_key(), pos_integer(), RateLimit.t()) :: :ok
+  def rate_limit(server, key, sequence, %RateLimit{} = rate_limit) do
+    GenServer.cast(server, {:rate_limit, self(), key, sequence, rate_limit})
   end
 
   @doc "Returns the remedy text for a reached plan limit."
@@ -141,12 +179,15 @@ defmodule MingaClaudeBridge.Status do
          Keyword.get_lazy(opts, :reporter, fn -> :persistent_term.get(@reporter_key, nil) end),
        report: Keyword.get(opts, :report, &default_report/2),
        cache: %{},
-       label: nil,
-       limited: false,
-       rate_limit: nil,
+       cutoffs: %{},
+       observed_windows: %{},
+       local_logins: %{},
+       conversations: %{},
+       shared_ready: nil,
        models: nil,
        context_windows: %{},
        windows: %{},
+       reported_windows_key: nil,
        credential_states: %{},
        ready_labels: %{},
        usage_labels: %{},
@@ -171,21 +212,71 @@ defmodule MingaClaudeBridge.Status do
   end
 
   def handle_call({:put, key, availability}, _from, state) do
-    cache = Map.put(state.cache, key, {availability, System.monotonic_time(:millisecond)})
-    state = apply_availability(%{state | cache: cache}, key, availability)
-    {:reply, :ok, state}
+    {:reply, :ok, put_availability(state, key, availability)}
+  end
+
+  def handle_call({:confirm_discovery, key, label, models}, _from, state) do
+    case current_limit(state, Env.quota_key(key)) do
+      {nil, state} ->
+        state = put_availability(state, key, {:ready, label})
+        {:reply, :ok, %{state | shared_ready: {key, label}, models: models}}
+
+      {{:rate_limited, _resets_at}, state} ->
+        {:reply, {:limited, shared_ready_label(state)}, state}
+    end
   end
 
   def handle_call({:no_subscription, key, remedy}, _from, state) do
     availability = {:unavailable, :no_subscription, remedy}
-    cache = Map.put(state.cache, key, {availability, System.monotonic_time(:millisecond)})
     other_usable? = other_credential_usable?(state.credential_states, key)
-    state = apply_availability(%{state | cache: cache}, key, availability)
+    state = put_availability(state, key, availability)
     unless other_usable?, do: report(state, availability)
     {:reply, :ok, state}
   end
 
-  def handle_call(:latest_rate_limit, _from, state), do: {:reply, state.rate_limit, state}
+  def handle_call({:active_limit, key}, _from, state) do
+    {limit, state} = current_limit(state, key)
+    {:reply, limit, state}
+  end
+
+  def handle_call(:ready_label, _from, state), do: {:reply, shared_ready_label(state), state}
+
+  def handle_call({:local_credential, launch_key}, _from, state) do
+    credential =
+      case Map.fetch(state.local_logins, launch_key) do
+        {:ok, quota_key} -> {quota_key, launch_key}
+        :error -> :unprobed
+      end
+
+    {:reply, credential, state}
+  end
+
+  def handle_call({:observe_local_login, launch_key, identity}, _from, state) do
+    previous = Map.get(state.local_logins, launch_key, :local_login)
+    quota_key = if identity, do: {:local_login, identity}, else: previous
+    state = %{state | local_logins: Map.put(state.local_logins, launch_key, quota_key)}
+
+    state =
+      if previous == :local_login and quota_key != :local_login,
+        do: attribute_local_cutoffs(state, quota_key),
+        else: state
+
+    {:reply, {quota_key, launch_key}, state}
+  end
+
+  def handle_call({:bind_conversation, id, quota_key}, _from, state) do
+    case Map.fetch(state.conversations, id) do
+      {:ok, ^quota_key} ->
+        {:reply, :ok, state}
+
+      {:ok, _other} ->
+        {:reply, {:error, :credential_changed}, state}
+
+      :error ->
+        {:reply, :ok, %{state | conversations: Map.put(state.conversations, id, quota_key)}}
+    end
+  end
+
   def handle_call(:models, _from, state), do: {:reply, state.models, state}
 
   def handle_call({:put_models, models}, _from, state),
@@ -238,25 +329,46 @@ defmodule MingaClaudeBridge.Status do
     do: {:reply, Map.get(state.usage_labels, key), state}
 
   def handle_call({:put_usage, key, answer}, _from, state) do
-    state = %{state | windows: PlanUsage.from_get_usage(answer)}
-    report_windows(state)
+    quota_key = Env.quota_key(key)
+
+    state = %{
+      state
+      | windows: Map.put(state.windows, quota_key, PlanUsage.from_get_usage(answer))
+    }
+
+    state = publish_windows(state, quota_key)
     {:reply, :ok, adopt_usage_label(state, key, PlanUsage.plan_label(answer))}
   end
 
   def handle_call(:usage_failed, _from, state) do
-    if state.windows == %{}, do: report_windows(state)
+    if reported_windows(state) == %{}, do: report_windows(state, [])
     {:reply, :ok, state}
   end
 
   def handle_call(:plan_windows, _from, state),
-    do: {:reply, PlanUsage.to_list(state.windows), state}
+    do: {:reply, display_windows(state), state}
+
+  def handle_call({:use_plan_windows, key}, _from, state) do
+    quota_key = Env.quota_key(key)
+
+    state =
+      if state.reported_windows_key in [nil, quota_key],
+        do: state,
+        else: publish_windows(state, quota_key)
+
+    {:reply, :ok, state}
+  end
 
   @impl true
-  def handle_cast({:rate_limit, rate_limit}, state), do: {:noreply, record(state, rate_limit)}
+  def handle_cast({:rate_limit, session, key, sequence, rate_limit}, state),
+    do: {:noreply, observe_limit(state, session, key, sequence, rate_limit)}
 
   @impl true
-  def handle_info({:claude_bridge_rate_limit, _session, %RateLimit{} = rate_limit}, state),
-    do: {:noreply, record(state, rate_limit)}
+  def handle_info(
+        {:claude_bridge_rate_limit, session, key, sequence, %RateLimit{} = rate_limit},
+        state
+      ),
+      do: {:noreply, observe_limit(state, session, key, sequence, rate_limit)}
 
   def handle_info({:DOWN, monitor, :process, _pid, _reason}, state) do
     case Enum.find(state.measuring, fn {_key, ref} -> ref == monitor end) do
@@ -274,11 +386,62 @@ defmodule MingaClaudeBridge.Status do
   defp notify(%{notify: pid}, message) when is_pid(pid), do: send(pid, message)
   defp notify(_state, _message), do: :ok
 
+  defp shared_ready_label(%{shared_ready: {_key, label}}), do: label
+  defp shared_ready_label(%{shared_ready: nil}), do: "Claude Code"
+
+  # Learning the first identity is not evidence of a login switch.
+  # Attribute its cutoff once rather than applying it to all subsequent accounts.
+  defp attribute_local_cutoffs(state, key) do
+    case Map.pop(state.cutoffs, :local_login) do
+      {nil, _cutoffs} ->
+        state
+
+      {unknown, cutoffs} ->
+        cutoffs = Map.update(cutoffs, key, unknown, &Map.merge(unknown, &1))
+        %{state | cutoffs: cutoffs}
+    end
+  end
+
+  defp current_limit(state, key) do
+    now = System.os_time(:second)
+    {cutoff, cutoffs} = latest_cutoff(state.cutoffs, key, now)
+    limit = if cutoff > now, do: {:rate_limited, cutoff}
+    {limit, %{state | cutoffs: cutoffs}}
+  end
+
+  defp latest_cutoff(cutoffs, key, now) do
+    case Map.fetch(cutoffs, key) do
+      {:ok, sources} ->
+        {latest, expired} =
+          Enum.reduce(sources, {now, []}, fn
+            {source, {at, _sequence}}, {latest, expired} when at <= now ->
+              {latest, [source | expired]}
+
+            {_source, {at, _sequence}}, {latest, expired} ->
+              {max(latest, at), expired}
+          end)
+
+        {latest, put_cutoffs(cutoffs, key, Map.drop(sources, expired))}
+
+      :error ->
+        {now, cutoffs}
+    end
+  end
+
+  defp put_cutoffs(cutoffs, key, sources) when map_size(sources) == 0,
+    do: Map.delete(cutoffs, key)
+
+  defp put_cutoffs(cutoffs, key, sources), do: Map.put(cutoffs, key, sources)
+
+  defp put_availability(state, key, availability) do
+    cache = Map.put(state.cache, key, {availability, System.monotonic_time(:millisecond)})
+    apply_availability(%{state | cache: cache}, key, availability)
+  end
+
   defp apply_availability(state, key, {:ready, label}) do
     %{
       state
-      | label: label,
-        credential_states: Map.put(state.credential_states, key, :ready),
+      | credential_states: Map.put(state.credential_states, key, :ready),
         ready_labels: Map.put(state.ready_labels, key, label)
     }
   end
@@ -313,22 +476,18 @@ defmodule MingaClaudeBridge.Status do
     |> Enum.any?(&(&1 in [:ready, :transient]))
   end
 
-  # The account answer may lack a plan name. When usage names the plan and this credential's own
-  # check was ready with the generic or inconclusive label, the route reports the plan. Another
-  # credential's readiness never counts.
+  # A measurement may finish after Minga discarded its discovery.
+  # Keep the plan for the next check instead of relabeling the host's selected account.
   defp adopt_usage_label(state, _key, nil), do: state
 
   defp adopt_usage_label(state, key, usage_label) do
     state = %{state | usage_labels: Map.put(state.usage_labels, key, usage_label)}
 
-    case {Map.get(state.ready_labels, key), state.limited} do
-      {label, false} when label in ["Claude Code", @inconclusive_label] ->
-        report(state, {:ready, usage_label})
-
+    case Map.get(state.ready_labels, key) do
+      label when label in ["Claude Code", @inconclusive_label] ->
         %{
           state
-          | label: usage_label,
-            ready_labels: Map.put(state.ready_labels, key, usage_label),
+          | ready_labels: Map.put(state.ready_labels, key, usage_label),
             cache: Map.delete(state.cache, key)
         }
 
@@ -337,39 +496,65 @@ defmodule MingaClaudeBridge.Status do
     end
   end
 
-  defp record(state, %RateLimit{} = rate_limit) do
-    state = %{
-      state
-      | rate_limit: rate_limit,
-        windows: PlanUsage.apply_rate_limit(state.windows, rate_limit)
-    }
+  defp observe_limit(state, session, key, sequence, rate_limit) do
+    key = Env.quota_key(key)
+    now = System.os_time(:second)
+    {_latest, cutoffs} = latest_cutoff(state.cutoffs, key, now)
+    sources = Map.get(cutoffs, key, %{})
+    source = {session, rate_limit.rate_limit_type}
 
-    if rate_limit.rate_limit_type != nil, do: report_windows(state)
-    availability(state, rate_limit)
-  end
+    sources =
+      case {Map.get(sources, source), rate_limit} do
+        {{_at, prior}, _event} when sequence <= prior ->
+          sources
 
-  defp availability(state, %RateLimit{status: :rejected} = rate_limit) do
-    if state.limited do
-      state
+        {_prior, %RateLimit{status: :rejected, resets_at: at}} when is_number(at) and at > now ->
+          Map.put(sources, source, {at, sequence})
+
+        {_prior, %RateLimit{status: status, rate_limit_type: window}}
+        when status in [:allowed, :allowed_warning] and not is_nil(window) ->
+          # Independent subprocesses have no shared order of provider observations.
+          Map.delete(sources, source)
+
+        _other ->
+          sources
+      end
+
+    state = %{state | cutoffs: put_cutoffs(cutoffs, key, sources)}
+
+    if rate_limit.rate_limit_type != nil and sequence > Map.get(state.observed_windows, key, 0) do
+      windows = Map.get(state.windows, key, %{})
+      windows = Map.put(state.windows, key, PlanUsage.apply_rate_limit(windows, rate_limit))
+      observed_windows = Map.put(state.observed_windows, key, sequence)
+      publish_windows(%{state | windows: windows, observed_windows: observed_windows}, key)
     else
-      report(state, {:unavailable, :rate_limited, limit_remedy(rate_limit.resets_at)})
-      %{state | limited: true, cache: %{}}
+      state
     end
   end
 
-  defp availability(state, %RateLimit{}) do
-    if state.limited do
-      report(state, {:ready, state.label || "Claude Code"})
-      %{state | limited: false, cache: %{}}
-    else
-      state
+  defp reported_windows(state), do: Map.get(state.windows, state.reported_windows_key, %{})
+
+  defp publish_windows(state, key) do
+    state = %{state | reported_windows_key: key}
+    report_windows(state, display_windows(state))
+    state
+  end
+
+  # Minga uses rejected windows to reinterpret failures on the entire route.
+  # Utilization and reset times are display data; only a request's own error can reject it.
+  defp display_windows(state) do
+    for window <- PlanUsage.to_list(reported_windows(state)) do
+      case window do
+        %{status: :rejected} -> %{window | status: :warning}
+        _other -> window
+      end
     end
   end
 
-  defp report_windows(%{reporter: nil}), do: :ok
+  defp report_windows(%{reporter: nil}, _windows), do: :ok
 
-  defp report_windows(%{reporter: reporter, report_usage: report_usage, windows: windows}) do
-    report_usage.(reporter, PlanUsage.to_list(windows))
+  defp report_windows(%{reporter: reporter, report_usage: report_usage}, windows) do
+    report_usage.(reporter, windows)
   rescue
     _error -> :ok
   end

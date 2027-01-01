@@ -12,7 +12,8 @@ defmodule MingaClaudeBridge.Route do
 
     * The request adds only tool results, and the session waits for them: the results answer the held tool calls.
     * The request adds only user messages, and the session is idle: they are sent as the next prompt.
-    * Anything else (a new conversation, an edit, branch, reset, compaction, a changed system prompt, tool set, model, or effort, a dead session, or a mix of tool results and user input): the old session stops and a fresh one starts. Earlier history is imported as a transcript with the original text and images. Tool calls and results are marked in the transcript rather than recreated as live calls.
+    * An edit, branch, reset, compaction, changed launch configuration, dead session, or mix of tool results and user input starts a fresh process under the same credential. Earlier text and images are imported, and tool calls and results are marked as history rather than recreated as live calls.
+    * A new credential cannot receive a conversation bound to a different credential. Exact tool results can still settle calls already in flight on the original process.
 
   After a turn finishes without an error, the session records the request's history plus the reply in the same normalized form Minga sends next time. A turn that ends with Claude Code's `result` also refreshes plan usage with `get_usage` on the now idle session.
 
@@ -28,10 +29,9 @@ defmodule MingaClaudeBridge.Route do
   @behaviour MingaAgent.InferenceRoute
 
   alias MingaAgent.InferenceRoute.{Credential, Request, Response}
-  alias MingaClaudeBridge.{History, Launch, Session, Status}
+  alias MingaClaudeBridge.{Env, History, Launch, Session, Status}
   alias MingaClaudeBridge.Route.{Config, Mapping, Probe}
   alias MingaClaudeBridge.Session.Request, as: SessionRequest
-  alias MingaClaudeBridge.Wire.RateLimit
 
   require Logger
 
@@ -63,7 +63,7 @@ defmodule MingaClaudeBridge.Route do
   @doc """
   Checks readiness and returns the route's visible catalog in one step for Minga's `InferenceRoute.discover/2` callback.
 
-  Runs a fresh probe (bypassing the short TTL cache) unless an active plan limit with a future reset time is in force, so explicit re-checks detect recovery without restarting Minga. Returns `[]` only for confirmed signed-out or no-subscription results, and `:keep_models` for transient failures and plan limits.
+  Runs a fresh probe (bypassing the short TTL cache) unless this credential has an active plan limit. Discovery readiness is shared across credentials, so a plan limit keeps the shared route ready and its models visible; the usage report shows the limit, and requests with the limited credential are refused until recovery. Returns `[]` only for confirmed signed-out or no-subscription results, and `:keep_models` for transient failures and plan limits.
   """
   @impl true
   @spec discover(keyword() | Config.t(), Credential.t() | nil) ::
@@ -73,28 +73,61 @@ defmodule MingaClaudeBridge.Route do
     do: discover(Config.load(config), credential)
 
   def discover(%Config{} = config, credential) do
-    env = credential_env(credential)
-    key = credential_key(env)
+    {env, base_key} = bind_credential(config, credential)
 
-    case limited(config) do
-      {:unavailable, _kind, _remedy} = limited ->
-        {limited, :keep_models}
+    {key, auth} =
+      case base_key do
+        {:local_login, _launch_key} -> observe_auth(config, env, base_key)
+        _oauth -> {base_key, nil}
+      end
 
-      :not_limited ->
-        availability = probe_availability(config, env)
-        Status.put(config.status, key, availability)
+    case Status.active_limit(config.status, key) do
+      {:rate_limited, _resets_at} ->
+        limited_discovery(config, Status.ready_label(config.status))
 
-        case availability do
-          {:ready, _label} ->
+      nil ->
+        {_key, auth} = if auth, do: {key, auth}, else: observe_auth(config, env, key)
+        discover_unlimited(config, env, key, auth)
+    end
+  end
+
+  defp discover_unlimited(config, env, key, auth) do
+    case probe_availability(config, env, key, auth) do
+      {:ready, label, models} ->
+        case Status.confirm_discovery(config.status, key, label, models) do
+          :ok ->
+            Status.use_plan_windows(config.status, key)
             start_measurement(config, env, key)
-            {availability, models_from_config(config)}
+            {{:ready, label}, models_from_config(config)}
 
-          {:unavailable, reason, _remedy} when reason in @hidden_reasons ->
-            {availability, []}
-
-          {:unavailable, _transient, _remedy} ->
-            {availability, :keep_models}
+          {:limited, shared_label} ->
+            limited_discovery(config, shared_label)
         end
+
+      {:unavailable, reason, _remedy} = availability ->
+        Status.put(config.status, key, availability)
+        {availability, if(reason in @hidden_reasons, do: [], else: :keep_models)}
+    end
+  end
+
+  defp limited_discovery(config, fallback_label) do
+    label =
+      case installed_status(config, MingaClaudeBridge.route_id()) do
+        %{availability: {:ready, label}} -> label
+        _unknown_or_older_host -> fallback_label
+      end
+
+    {{:ready, label}, :keep_models}
+  end
+
+  defp installed_status(%Config{host_status: read}, id) when is_function(read, 1), do: read.(id)
+
+  defp installed_status(%Config{}, id) do
+    registry = MingaAgent.InferenceRouteRegistry
+
+    if Code.ensure_loaded?(registry) and function_exported?(registry, :cached_statuses, 1) do
+      read = Function.capture(registry, :cached_statuses, 1)
+      Map.get(read.(registry), id)
     end
   end
 
@@ -127,13 +160,31 @@ defmodule MingaClaudeBridge.Route do
     do: {:provider_error, "Claude Code reported a billing error. Check your Claude plan."}
 
   def classify_error({:rate_limited, resets_at}),
-    do: {:rate_limited, Status.limit_remedy(resets_at)}
+    do: {:usage_limit_reached, Status.limit_remedy(resets_at)}
+
+  def classify_error({:claude_rate_limit, text}) do
+    if plan_limit_text?(text),
+      do: classify_error({:rate_limited, nil}),
+      else: {:rate_limited, "Claude Code is temporarily rate limited. Try again shortly."}
+  end
 
   def classify_error({:claude_error, _subtype, text}) when is_binary(text) do
-    if rate_limit_text?(text),
-      do: {:rate_limited, Status.limit_remedy(nil)},
-      else: {:provider_error, "Claude Code reported an error: #{text}"}
+    cond do
+      plan_limit_text?(text) -> classify_error({:rate_limited, nil})
+      text =~ ~r/rate limit/i -> classify_error({:claude_rate_limit, text})
+      true -> {:provider_error, "Claude Code reported an error: #{text}"}
+    end
   end
+
+  def classify_error(:credential_changed),
+    do:
+      {:auth_failed,
+       "This conversation uses a different Claude credential. Start a new conversation to use the current credential."}
+
+  def classify_error(:credential_binding_unavailable),
+    do:
+      {:unreachable,
+       "The Claude bridge could not verify this conversation's credential. Try again."}
 
   def classify_error({:claude_exited, status}),
     do:
@@ -212,38 +263,52 @@ defmodule MingaClaudeBridge.Route do
   @spec availability(String.t(), Credential.t() | nil, Config.t()) ::
           MingaAgent.InferenceRoute.availability()
   def availability(_route_id, credential, %Config{} = config) do
-    env = credential_env(credential)
-    key = credential_key(env)
+    {env, base_key} = bind_credential(config, credential)
+    key = known_credential(config, base_key)
 
-    case limited(config) do
-      {:unavailable, _kind, _remedy} = limited -> limited
-      :not_limited -> cached_availability(config, env, key)
+    case Status.active_limit(config.status, key) do
+      {:rate_limited, resets_at} -> {:unavailable, :rate_limited, Status.limit_remedy(resets_at)}
+      nil -> cached_availability(config, env, base_key, key)
     end
   end
 
-  # A plan limit Claude Code reported stays in force until its reset time, because a probe cannot see it.
-  defp limited(config) do
-    now = System.os_time(:second)
+  defp cached_availability(config, env, base_key, key) do
+    case Status.cached(config.status, key, config.availability_ttl) do
+      {:ok, availability} -> availability
+      :miss -> fresh_availability(config, env, base_key)
+    end
+  end
 
-    case Status.latest_rate_limit(config.status) do
-      %RateLimit{status: :rejected, resets_at: resets_at}
-      when is_number(resets_at) and resets_at > now ->
+  defp fresh_availability(config, env, base_key) do
+    {key, auth} = observe_auth(config, env, base_key)
+
+    case Status.active_limit(config.status, key) do
+      {:rate_limited, resets_at} ->
         {:unavailable, :rate_limited, Status.limit_remedy(resets_at)}
 
-      _not_limited ->
-        :not_limited
+      nil ->
+        probe_route_availability(config, env, key, auth)
     end
   end
 
-  defp cached_availability(config, env, key) do
-    case Status.cached(config.status, key, config.availability_ttl) do
-      {:ok, availability} ->
-        availability
-
-      :miss ->
-        availability = probe_availability(config, env)
+  defp probe_route_availability(config, env, key, auth) do
+    case probe_availability(config, env, key, auth) do
+      {:ready, label, models} ->
+        availability = {:ready, label}
         Status.put(config.status, key, availability)
-        if match?({:ready, _label}, availability), do: start_measurement(config, env, key)
+
+        case Status.active_limit(config.status, key) do
+          {:rate_limited, resets_at} ->
+            {:unavailable, :rate_limited, Status.limit_remedy(resets_at)}
+
+          nil ->
+            Status.put_models(config.status, models)
+            start_measurement(config, env, key)
+            availability
+        end
+
+      {:unavailable, _reason, _remedy} = availability ->
+        Status.put(config.status, key, availability)
         availability
     end
   end
@@ -258,7 +323,7 @@ defmodule MingaClaudeBridge.Route do
   defp measure(config, env, key) do
     deadline = System.monotonic_time(:millisecond) + config.measure_deadline
 
-    case Probe.start_ready(config, env, "measure-") do
+    case Probe.start_ready(config, env, key, "measure-") do
       {:ok, session, info} ->
         model_ids = for %{"value" => id} <- info.models, is_binary(id), do: id
         # Usage first and reported at once: it changes between checks, the windows rarely do.
@@ -267,9 +332,7 @@ defmodule MingaClaudeBridge.Route do
             Status.put_usage(config.status, key, usage)
 
           {:error, reason} ->
-            Logger.warning(
-              "claude_bridge: usage check failed for credential #{key} (#{usage_failure(reason)})"
-            )
+            Logger.warning("claude_bridge: usage check failed (#{usage_failure(reason)})")
 
             Status.usage_failed(config.status)
         end
@@ -287,19 +350,55 @@ defmodule MingaClaudeBridge.Route do
   @doc "`stream/1` with an explicit config."
   @spec stream(Request.t(), Config.t()) :: {:ok, Response.t()}
   def stream(%Request{conversation: conversation} = request, %Config{} = config) do
-    case conversation do
-      %{purpose: :turn, session_id: id} when is_binary(id) and id != "" ->
-        turn(request, id, config)
+    {env, base_key} = bind_credential(config, request.credential)
+    key = stream_credential(config, env, base_key)
+    credential = {env, key}
+    id = conversation_id(conversation)
 
-      _isolated ->
-        isolated(request, config)
+    case admit_conversation(config, id, key) do
+      :ok ->
+        stream_admitted(request, id, config, credential)
+
+      {:error, :credential_changed} ->
+        case {conversation, List.last(request.messages)} do
+          {%{purpose: :turn}, %{role: :tool}} ->
+            turn(request, id, config, credential, :held_tools_only)
+
+          _other ->
+            {:ok, failed(:credential_changed)}
+        end
+
+      {:error, reason} ->
+        {:ok, failed(reason)}
     end
   end
 
+  defp stream_admitted(
+         %Request{conversation: %{purpose: :turn}} = request,
+         id,
+         config,
+         credential
+       )
+       when is_binary(id),
+       do: turn(request, id, config, credential, :new_input_allowed)
+
+  defp stream_admitted(request, _id, config, {_env, key} = credential) do
+    case Status.active_limit(config.status, key) do
+      nil -> isolated(request, config, credential)
+      limit -> reject_limited(config, key, limit)
+    end
+  end
+
+  defp conversation_id(%{session_id: id}) when is_binary(id) and id != "", do: id
+  defp conversation_id(_no_id), do: nil
+
+  defp admit_conversation(_config, nil, _key), do: :ok
+  defp admit_conversation(config, id, key), do: Status.bind_conversation(config.status, id, key)
+
   # Availability
 
-  defp probe_availability(config, env) do
-    case Probe.auth_status(config, env) do
+  defp probe_availability(config, env, key, auth_status) do
+    case auth_status do
       :signed_out ->
         {:unavailable, :not_signed_in, @sign_in_remedy}
 
@@ -314,15 +413,15 @@ defmodule MingaClaudeBridge.Route do
         unavailable(reason)
 
       {:signed_in, auth_label} ->
-        probe_initialize(config, env, auth_label)
+        probe_initialize(config, env, key, auth_label)
 
       _inconclusive_or_skip_or_transient ->
-        probe_initialize(config, env, nil)
+        probe_initialize(config, env, key, nil)
     end
   end
 
-  defp probe_initialize(config, env, auth_label) do
-    case Probe.run(config, env) do
+  defp probe_initialize(config, env, key, auth_label) do
+    case Probe.run(config, env, key) do
       {:ok, %{account: account} = info} ->
         cond do
           Probe.explicitly_signed_out?(account) ->
@@ -332,8 +431,7 @@ defmodule MingaClaudeBridge.Route do
             {:unavailable, :no_subscription, @no_subscription_remedy}
 
           true ->
-            Status.put_models(config.status, info.models)
-            {:ready, ready_label(account || %{}, auth_label, config, env)}
+            {:ready, ready_label(account || %{}, auth_label, config, key), info.models}
         end
 
       {:error, reason} ->
@@ -341,11 +439,8 @@ defmodule MingaClaudeBridge.Route do
     end
   end
 
-  defp ready_label(account, auth_label, config, env) do
-    case Probe.plan_label(
-           account,
-           auth_label || Status.usage_label(config.status, credential_key(env))
-         ) do
+  defp ready_label(account, auth_label, config, key) do
+    case Probe.plan_label(account, auth_label || Status.usage_label(config.status, key)) do
       "Claude Code" -> Probe.inconclusive_label()
       label -> label
     end
@@ -380,7 +475,7 @@ defmodule MingaClaudeBridge.Route do
 
   # Turns
 
-  defp turn(request, conversation_id, config) do
+  defp turn(request, conversation_id, config, {_env, key} = credential, admission) do
     effort = Mapping.effort(request)
     tools = Mapping.tools(request.tools)
 
@@ -392,10 +487,8 @@ defmodule MingaClaudeBridge.Route do
 
     # Claude Code keeps every prompt it received, even in a failed or stopped turn.
     # So anything but a success makes the next request start fresh.
-    key = credential_key(credential_env(request.credential))
-
     record = fn
-      session, {:completed, text, calls, reason} ->
+      session, session_key, {:completed, text, calls, reason} ->
         entries = history_request.entries ++ [Mapping.assistant_entry(text, calls)]
 
         history =
@@ -407,31 +500,54 @@ defmodule MingaClaudeBridge.Route do
         remember(session, history)
 
         # A turn that reached Claude Code's `result` leaves the session idle for `get_usage`.
-        if reason in [:stop, :length, :refusal], do: refresh_usage(config, session, key)
+        if reason in [:stop, :length, :refusal], do: refresh_usage(config, session, session_key)
 
-      session, :failed ->
+      session, _session_key, :failed ->
         remember(session, History.new())
     end
 
-    case plan(config, conversation_id, request, history_request, tools) do
-      {:continue, session, session_request} ->
-        send_request(config, session, session_request, key, record, fn -> :ok end)
+    plan = plan(config, conversation_id, key, request, history_request, tools)
 
-      :fresh ->
-        start_fresh(config, conversation_id, request, effort, tools, key, record)
+    case plan do
+      # Answer tool calls already in flight with the credential that actually ran the query.
+      {:continue, session, session_key,
+       %SessionRequest{kind: {:tool_results, _}} = session_request} ->
+        send_request(config, session, session_request, session_key, record, fn -> :ok end)
+
+      _other when admission == :held_tools_only ->
+        {:ok, failed(:credential_changed)}
+
+      _other ->
+        dispatch_new_input(config, key, plan, record, fn ->
+          start_fresh(config, conversation_id, request, effort, tools, credential, record)
+        end)
     end
   end
 
-  defp plan(config, conversation_id, request, history_request, tools) do
-    with session when is_pid(session) <- lookup(config, conversation_id),
+  defp dispatch_new_input(config, key, plan, record, start_fresh) do
+    case {Status.active_limit(config.status, key), plan} do
+      {{:rate_limited, _resets_at} = limit, _plan} ->
+        reject_limited(config, key, limit)
+
+      {nil, {:continue, session, ^key, session_request}} ->
+        send_request(config, session, session_request, key, record, fn -> :ok end)
+
+      {nil, :fresh} ->
+        start_fresh.()
+    end
+  end
+
+  defp plan(config, conversation_id, key, request, history_request, tools) do
+    with {session, session_key} <- lookup(config, conversation_id),
          {:continue, new} <- History.compare(Session.seen(session), history_request),
          {:ok, session_request} <-
            continue_request(
              Mapping.continuation(Enum.take(request.messages, -length(new))),
              Session.phase(session),
-             tools
+             tools,
+             key == session_key
            ) do
-      {:continue, session, session_request}
+      {:continue, session, session_key, session_request}
     else
       _fresh -> :fresh
     end
@@ -439,23 +555,25 @@ defmodule MingaClaudeBridge.Route do
     :exit, _session_gone -> :fresh
   end
 
-  defp continue_request({:tool_results, results}, :awaiting_tool_results, tools),
+  defp continue_request({:tool_results, results}, :awaiting_tool_results, tools, _same_launch?),
     do: {:ok, SessionRequest.tool_results(results, tools)}
 
-  defp continue_request({:prompt, blocks}, :idle, tools),
+  defp continue_request({:prompt, blocks}, :idle, tools, true),
     do: {:ok, SessionRequest.prompt(blocks, tools)}
 
-  defp continue_request(_continuation, _phase, _tools), do: :fresh
+  defp continue_request(_continuation, _phase, _tools, _same_launch?), do: :fresh
 
-  defp start_fresh(config, conversation_id, request, effort, tools, key, record) do
+  defp start_fresh(config, conversation_id, request, effort, tools, credential, record) do
     stop_conversation(config, conversation_id)
+    {_env, key} = credential
+    registration = {:conversation, conversation_id, make_ref()}
 
     opts =
-      session_opts(config, request, effort, tools,
+      session_opts(config, request, effort, tools, credential,
         session_key: Mapping.workdir_key(conversation_id)
       ) ++
         [
-          name: {:via, Registry, {config.registry, {:conversation, conversation_id, make_ref()}}},
+          name: {:via, Registry, {config.registry, registration, key}},
           owner: conversation_owner(request)
         ]
 
@@ -469,12 +587,11 @@ defmodule MingaClaudeBridge.Route do
     end
   end
 
-  defp isolated(request, config) do
+  defp isolated(request, config, {_env, key} = credential) do
     effort = Mapping.effort(request)
-    key = credential_key(credential_env(request.credential))
 
     opts =
-      session_opts(config, request, effort, [],
+      session_opts(config, request, effort, [], credential,
         session_key: "isolated-" <> MingaClaudeBridge.Workdir.random_key()
       ) ++
         [owner: self()]
@@ -489,13 +606,13 @@ defmodule MingaClaudeBridge.Route do
     end
   end
 
-  defp session_opts(config, request, effort, tools, transport_extra) do
+  defp session_opts(config, request, effort, tools, {env, key}, transport_extra) do
     {transport, transport_opts} = config.transport
 
     transport_opts =
       transport_opts
       |> Keyword.merge(transport_extra)
-      |> Keyword.put(:credential_env, credential_env(request.credential))
+      |> Keyword.put(:credential_env, env)
 
     [
       transport: {transport, transport_opts},
@@ -505,7 +622,8 @@ defmodule MingaClaudeBridge.Route do
       tools: tools,
       min_version: Launch.min_version(),
       persist_session: false,
-      on_rate_limit: GenServer.whereis(config.status)
+      on_rate_limit: GenServer.whereis(config.status),
+      credential_key: key
     ] ++ config.session_opts
   end
 
@@ -515,7 +633,7 @@ defmodule MingaClaudeBridge.Route do
         {:ok, response(config, session, ref, key, record, cleanup)}
 
       {:error, reason} ->
-        if record, do: record.(session, :failed)
+        if record, do: record.(session, key, :failed)
         cleanup.()
         {:ok, failed(reason)}
     end
@@ -539,7 +657,7 @@ defmodule MingaClaudeBridge.Route do
     # A stopped turn leaves no Claude Code process behind. The next request
     # starts fresh anyway, because Claude Code's transcript holds the stopped prompt.
     cancel = fn ->
-      if record, do: record.(session, :failed)
+      if record, do: record.(session, key, :failed)
       stop_session(session)
       cleanup.()
       :ok
@@ -561,7 +679,7 @@ defmodule MingaClaudeBridge.Route do
       {^ref, {:finish, reason}} ->
         reason = finish_reason(reason, config, key)
 
-        if record, do: record.(session, outcome(reason, acc))
+        if record, do: record.(session, key, outcome(reason, acc))
 
         {[{:finish, reason}], %{acc | done: true}}
 
@@ -589,18 +707,18 @@ defmodule MingaClaudeBridge.Route do
     error
   end
 
-  defp finish_reason({:error, {:claude_error, _subtype, text}} = error, config, _key)
-       when is_binary(text) do
-    case Status.latest_rate_limit(config.status) do
-      %RateLimit{status: :rejected, resets_at: resets_at} -> {:error, {:rate_limited, resets_at}}
-      _other -> if rate_limit_text?(text), do: {:error, {:rate_limited, nil}}, else: error
-    end
-  end
+  defp finish_reason({:error, {:claude_error, _subtype, text}} = error, _config, _key)
+       when is_binary(text),
+       do: if(plan_limit_text?(text), do: {:error, {:rate_limited, nil}}, else: error)
 
   defp finish_reason(reason, _config, _key), do: reason
 
-  defp rate_limit_text?(text),
-    do: text =~ ~r/(usage|rate|plan|weekly|session) limit|hit your limit/i
+  defp plan_limit_text?(text), do: text =~ ~r/(usage|plan|weekly|session) limit|hit your limit/i
+
+  defp reject_limited(config, key, reason) do
+    Status.use_plan_windows(config.status, key)
+    {:ok, failed(reason)}
+  end
 
   defp failed(reason), do: %Response{events: [{:finish, {:error, reason}}], cancel: fn -> :ok end}
 
@@ -608,8 +726,10 @@ defmodule MingaClaudeBridge.Route do
 
   defp lookup(config, conversation_id) do
     config.registry
-    |> Registry.select([{{{:conversation, conversation_id, :_}, :"$1", :_}, [], [:"$1"]}])
-    |> Enum.find(&Process.alive?/1)
+    |> Registry.select([
+      {{{:conversation, conversation_id, :_}, :"$1", :"$2"}, [], [{{:"$1", :"$2"}}]}
+    ])
+    |> Enum.find(fn {session, _key} -> Process.alive?(session) end)
   end
 
   defp stop_conversation(config, conversation_id) do
@@ -634,6 +754,43 @@ defmodule MingaClaudeBridge.Route do
   defp conversation_owner(%Request{conversation: %{owner: owner}}) when is_pid(owner), do: owner
   defp conversation_owner(_request), do: nil
 
+  defp bind_credential(%Config{transport: {_transport, opts}}, credential),
+    do: Env.bind_credential(credential_env(credential), opts)
+
+  defp observe_auth(config, env, key) do
+    {identity, classification} =
+      case Probe.auth_status(config, env) do
+        {:identified, identity, classification} -> {identity, classification}
+        classification -> {nil, classification}
+      end
+
+    case key do
+      {:local_login, _launch_key} ->
+        {Status.observe_local_login(config.status, key, identity), classification}
+
+      _oauth ->
+        {key, classification}
+    end
+  end
+
+  defp known_credential(config, {:local_login, _launch_key} = key) do
+    case Status.local_credential(config.status, key) do
+      :unprobed -> key
+      known -> known
+    end
+  end
+
+  defp known_credential(_config, key), do: key
+
+  defp stream_credential(config, env, {:local_login, _launch_key} = key) do
+    case Status.local_credential(config.status, key) do
+      :unprobed -> elem(observe_auth(config, env, key), 0)
+      known -> known
+    end
+  end
+
+  defp stream_credential(_config, _env, key), do: key
+
   defp credential_env(%Credential{env: env}) when is_map(env), do: env
   defp credential_env(%{env: env}) when is_map(env), do: env
   defp credential_env(_none), do: %{}
@@ -647,9 +804,7 @@ defmodule MingaClaudeBridge.Route do
           Status.put_usage(config.status, key, usage)
 
         {:error, reason} ->
-          Logger.debug(
-            "claude_bridge: usage refresh failed for credential #{key} (#{usage_failure(reason)})"
-          )
+          Logger.debug("claude_bridge: usage refresh failed (#{usage_failure(reason)})")
 
           Status.usage_failed(config.status)
       end
@@ -658,10 +813,6 @@ defmodule MingaClaudeBridge.Route do
     # The task supervisor is gone when the extension is stopping; skip this refresh.
     :exit, _reason -> :ok
   end
-
-  @doc false
-  @spec credential_key(%{optional(String.t()) => String.t()}) :: non_neg_integer()
-  def credential_key(env), do: :erlang.phash2(env)
 
   defp to_models(entries, windows) do
     entries

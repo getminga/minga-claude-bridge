@@ -57,6 +57,39 @@ defmodule MingaClaudeBridge.Env do
 
   @user_vars ~w(USER LOGNAME)
 
+  @oauth_var "CLAUDE_CODE_OAUTH_TOKEN"
+
+  @typedoc "An opaque OAuth identity or local CLI account, with `:local_login` for an unverified local account."
+  @type quota_key :: binary() | :local_login | {:local_login, binary()}
+  @type credential_key :: {quota_key(), binary()}
+
+  @doc "Pins the OAuth token the child will see and derives opaque quota and launch identities. Never log the returned environment."
+  @spec bind_credential(env_map(), keyword()) :: {env_map(), credential_key()}
+  def bind_credential(credential, transport_opts) do
+    token =
+      Map.get_lazy(credential, @oauth_var, fn ->
+        case Keyword.fetch(transport_opts, :parent_env) do
+          {:ok, parent_env} -> Map.get(parent_env, @oauth_var, "")
+          :error -> System.get_env(@oauth_var, "")
+        end
+      end)
+
+    env = Map.put(credential, @oauth_var, token)
+
+    quota_key =
+      case token do
+        <<_byte, _rest::binary>> -> :crypto.hash(:sha256, token)
+        _no_token -> :local_login
+      end
+
+    launch_key = :crypto.hash(:sha256, :erlang.term_to_binary(env, [:deterministic]))
+    {env, {quota_key, launch_key}}
+  end
+
+  @doc "Returns the quota identity independently of launch settings."
+  @spec quota_key(credential_key()) :: quota_key()
+  def quota_key({quota_key, _launch_key}), do: quota_key
+
   @doc """
   Builds the child environment from the parent environment and the credential's `env` entry.
 

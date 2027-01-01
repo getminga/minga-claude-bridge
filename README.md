@@ -53,7 +53,7 @@ If Claude Code reports a response timeout or makes no progress for five minutes 
 
 ## Limits
 
-Requests through the bridge count against your Claude plan, exactly like using Claude Code yourself. Minga shows how much of your plan's five-hour and seven-day windows you have used, as Claude Code reports it: when `/model` checks the route, and after each reply. When you reach a plan limit, the turn fails with "Your Claude plan limit is reached. It resets at …", and `/model` shows the route as unavailable until that reset time.
+Requests through the bridge count against your Claude plan, exactly like using Claude Code yourself. Minga shows how much of your plan's five-hour and seven-day windows you have used, as Claude Code reports it: when `/model` checks the route, and after each reply. If the plan refuses a turn, the error shows the reset time when Claude Code provides one. The bridge keeps that account's cutoff until the window resets or the same Claude Code process reports recovery for that window. Another process's allowance might be older, so it does not lift the cutoff. If you switch your local Claude login, re-check the route in `/model`. When the previous login could not be identified, reporting an account for the first time does not prove it changed, so the existing cutoff still applies.
 
 ## What the bridge turns off in Claude Code
 
@@ -71,6 +71,8 @@ If Claude Code reports any tool other than Minga's when a turn starts, the bridg
 ## Credentials and environment
 
 The bridge uses Claude Code's own login. It never reads or copies it.
+
+If you change the OAuth token or local Claude account, start a new Minga conversation. The running bridge will not send a conversation's existing history under a different known credential, even when both accounts have the same plan. Tool calls already in flight can finish on the original process. This protection does not persist across bridge restarts and can distinguish changes to a local login only when Claude Code reports enough account information during a re-check.
 
 The bridge removes variables that would send Claude Code somewhere else: everything starting with `ANTHROPIC_`, `AWS_`, or `NODE_`, the Bedrock, Vertex, and Foundry switches, a parent Claude Code session's variables, and Minga's own provider keys.
 
