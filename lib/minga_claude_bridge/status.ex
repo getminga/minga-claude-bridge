@@ -352,9 +352,9 @@ defmodule MingaClaudeBridge.Status do
     quota_key = Env.quota_key(key)
 
     state =
-      if state.reported_windows_key not in [nil, quota_key],
-        do: publish_windows(state, quota_key),
-        else: state
+      if state.reported_windows_key in [nil, quota_key],
+        do: state,
+        else: publish_windows(state, quota_key)
 
     {:reply, :ok, state}
   end
@@ -389,7 +389,8 @@ defmodule MingaClaudeBridge.Status do
   defp shared_ready_label(%{shared_ready: {_key, label}}), do: label
   defp shared_ready_label(%{shared_ready: nil}), do: "Claude Code"
 
-  # Learning the first identity is not evidence of a login switch. Retain the prior cutoff for that identity, without treating the unknown login as a wildcard for later accounts.
+  # Learning the first identity is not evidence of a login switch.
+  # Attribute its cutoff once rather than applying it to all subsequent accounts.
   defp attribute_local_cutoffs(state, key) do
     case Map.pop(state.cutoffs, :local_login) do
       {nil, _cutoffs} ->
@@ -475,7 +476,8 @@ defmodule MingaClaudeBridge.Status do
     |> Enum.any?(&(&1 in [:ready, :transient]))
   end
 
-  # A measurement may finish after Minga discarded its discovery. Cache its plan for the next check, but never replace the host's selected account from a background task.
+  # A measurement may finish after Minga discarded its discovery.
+  # Keep the plan for the next check instead of relabeling the host's selected account.
   defp adopt_usage_label(state, _key, nil), do: state
 
   defp adopt_usage_label(state, key, usage_label) do

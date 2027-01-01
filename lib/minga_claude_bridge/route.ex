@@ -87,23 +87,26 @@ defmodule MingaClaudeBridge.Route do
 
       nil ->
         {_key, auth} = if auth, do: {key, auth}, else: observe_auth(config, env, key)
+        discover_unlimited(config, env, key, auth)
+    end
+  end
 
-        case probe_availability(config, env, key, auth) do
-          {:ready, label, models} ->
-            case Status.confirm_discovery(config.status, key, label, models) do
-              :ok ->
-                Status.use_plan_windows(config.status, key)
-                start_measurement(config, env, key)
-                {{:ready, label}, models_from_config(config)}
+  defp discover_unlimited(config, env, key, auth) do
+    case probe_availability(config, env, key, auth) do
+      {:ready, label, models} ->
+        case Status.confirm_discovery(config.status, key, label, models) do
+          :ok ->
+            Status.use_plan_windows(config.status, key)
+            start_measurement(config, env, key)
+            {{:ready, label}, models_from_config(config)}
 
-              {:limited, shared_label} ->
-                limited_discovery(config, shared_label)
-            end
-
-          {:unavailable, reason, _remedy} = availability ->
-            Status.put(config.status, key, availability)
-            {availability, if(reason in @hidden_reasons, do: [], else: :keep_models)}
+          {:limited, shared_label} ->
+            limited_discovery(config, shared_label)
         end
+
+      {:unavailable, reason, _remedy} = availability ->
+        Status.put(config.status, key, availability)
+        {availability, if(reason in @hidden_reasons, do: [], else: :keep_models)}
     end
   end
 
@@ -123,7 +126,8 @@ defmodule MingaClaudeBridge.Route do
     registry = MingaAgent.InferenceRouteRegistry
 
     if Code.ensure_loaded?(registry) and function_exported?(registry, :cached_statuses, 1) do
-      registry |> apply(:cached_statuses, [registry]) |> Map.get(id)
+      read = Function.capture(registry, :cached_statuses, 1)
+      Map.get(read.(registry), id)
     end
   end
 
@@ -283,25 +287,29 @@ defmodule MingaClaudeBridge.Route do
         {:unavailable, :rate_limited, Status.limit_remedy(resets_at)}
 
       nil ->
-        case probe_availability(config, env, key, auth) do
-          {:ready, label, models} ->
-            availability = {:ready, label}
-            Status.put(config.status, key, availability)
+        probe_route_availability(config, env, key, auth)
+    end
+  end
 
-            case Status.active_limit(config.status, key) do
-              {:rate_limited, resets_at} ->
-                {:unavailable, :rate_limited, Status.limit_remedy(resets_at)}
+  defp probe_route_availability(config, env, key, auth) do
+    case probe_availability(config, env, key, auth) do
+      {:ready, label, models} ->
+        availability = {:ready, label}
+        Status.put(config.status, key, availability)
 
-              nil ->
-                Status.put_models(config.status, models)
-                start_measurement(config, env, key)
-                availability
-            end
+        case Status.active_limit(config.status, key) do
+          {:rate_limited, resets_at} ->
+            {:unavailable, :rate_limited, Status.limit_remedy(resets_at)}
 
-          {:unavailable, _reason, _remedy} = availability ->
-            Status.put(config.status, key, availability)
+          nil ->
+            Status.put_models(config.status, models)
+            start_measurement(config, env, key)
             availability
         end
+
+      {:unavailable, _reason, _remedy} = availability ->
+        Status.put(config.status, key, availability)
+        availability
     end
   end
 
@@ -349,16 +357,7 @@ defmodule MingaClaudeBridge.Route do
 
     case admit_conversation(config, id, key) do
       :ok ->
-        case conversation do
-          %{purpose: :turn} when not is_nil(id) ->
-            turn(request, id, config, credential, :new_input_allowed)
-
-          _isolated ->
-            case Status.active_limit(config.status, key) do
-              nil -> isolated(request, config, credential)
-              limit -> reject_limited(config, key, limit)
-            end
-        end
+        stream_admitted(request, id, config, credential)
 
       {:error, :credential_changed} ->
         case {conversation, List.last(request.messages)} do
@@ -371,6 +370,22 @@ defmodule MingaClaudeBridge.Route do
 
       {:error, reason} ->
         {:ok, failed(reason)}
+    end
+  end
+
+  defp stream_admitted(
+         %Request{conversation: %{purpose: :turn}} = request,
+         id,
+         config,
+         credential
+       )
+       when is_binary(id),
+       do: turn(request, id, config, credential, :new_input_allowed)
+
+  defp stream_admitted(request, _id, config, {_env, key} = credential) do
+    case Status.active_limit(config.status, key) do
+      nil -> isolated(request, config, credential)
+      limit -> reject_limited(config, key, limit)
     end
   end
 
@@ -503,19 +518,22 @@ defmodule MingaClaudeBridge.Route do
         {:ok, failed(:credential_changed)}
 
       _other ->
-        case Status.active_limit(config.status, key) do
-          {:rate_limited, _resets_at} = limit ->
-            reject_limited(config, key, limit)
+        dispatch_new_input(config, key, plan, record, fn ->
+          start_fresh(config, conversation_id, request, effort, tools, credential, record)
+        end)
+    end
+  end
 
-          nil ->
-            case plan do
-              {:continue, session, ^key, session_request} ->
-                send_request(config, session, session_request, key, record, fn -> :ok end)
+  defp dispatch_new_input(config, key, plan, record, start_fresh) do
+    case {Status.active_limit(config.status, key), plan} do
+      {{:rate_limited, _resets_at} = limit, _plan} ->
+        reject_limited(config, key, limit)
 
-              :fresh ->
-                start_fresh(config, conversation_id, request, effort, tools, credential, record)
-            end
-        end
+      {nil, {:continue, session, ^key, session_request}} ->
+        send_request(config, session, session_request, key, record, fn -> :ok end)
+
+      {nil, :fresh} ->
+        start_fresh.()
     end
   end
 

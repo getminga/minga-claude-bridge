@@ -95,33 +95,32 @@ defmodule MingaClaudeBridge.Route.AuthStatus do
   defp account_identity(%{"authMethod" => "none"}), do: nil
 
   defp account_identity(map) do
-    with nil <- public_field(map, ["accountUuid", "accountId"]) do
-      case {public_field(map, ["email"]), public_field(map, ["orgId", "organizationId"])} do
-        {email, org} when is_binary(email) and is_binary(org) ->
-          {:email_and_org, String.downcase(email), org}
-
-        _unidentified ->
-          nil
-      end
-    else
+    case public_field(map, ["accountUuid", "accountId"]) do
+      nil -> email_and_org(map)
       account -> {:account, account}
     end
   end
 
-  defp public_field(map, fields) do
-    Enum.find_value(fields, fn field ->
-      case Map.get(map, field) do
-        value when is_binary(value) ->
-          case String.trim(value) do
-            "" -> nil
-            value -> value
-          end
+  defp email_and_org(map) do
+    case {public_field(map, ["email"]), public_field(map, ["orgId", "organizationId"])} do
+      {email, org} when is_binary(email) and is_binary(org) ->
+        {:email_and_org, String.downcase(email), org}
 
-        _missing ->
-          nil
-      end
-    end)
+      _unidentified ->
+        nil
+    end
   end
+
+  defp public_field(map, fields), do: Enum.find_value(fields, &nonempty(Map.get(map, &1)))
+
+  defp nonempty(value) when is_binary(value) do
+    case String.trim(value) do
+      "" -> nil
+      value -> value
+    end
+  end
+
+  defp nonempty(_missing), do: nil
 
   @doc "Returns true only when a map contains an explicit no-subscription or revoked-entitlement signal. Missing plan labels return false."
   @spec no_entitlement_account?(map() | nil) :: boolean()
